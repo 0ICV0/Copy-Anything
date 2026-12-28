@@ -2,15 +2,19 @@
 
 Independent Windows x64 port of [Deepender25/Edge-Drop](https://github.com/Deepender25/Edge-Drop), based on GitHub main 0ce5c73. The upstream repository is only needed to regenerate the localized labels or vector icon data. See LICENSE and NOTICE.txt.
 
-## Windows 0.4.6
+## Windows 0.4.7
 
 Press **Alt+C** or use the tray icon to open the shelf. If the shortcut is taken, the app tries **Ctrl+Alt+C**. Run with `--demo` for sample data without listening to the clipboard. Normal mode saves clipboard history locally with Windows DPAPI and can start at login. Check privacy and startup preferences before copying confidential material. Temporary exported images may be stored unencrypted.
 
-The copy indicator now repaints as its window expands at different DPI settings. An open shelf shows immediate confirmation. Fullscreen protection, pause and the indicator setting are respected.
+The independent copy indicator previews when enabled or restyled in Appearance. Green confirms capture. Amber indicates an advertised format could not be saved after retries. Fullscreen protection, pause and the indicator setting are respected.
+
+Side docks show square image cards in standard view. Expand a single image or plain text card to open a separate rounded preview beside the shelf. Click the expansion button again to collapse it.
 
 ### الاستخدام
 
-افتح اللوحة من أيقونة التطبيق بجانب الساعة أو بالضغط على Alt+C. فعّل مؤشر النسخ من إعدادات المظهر. عند فتح اللوحة يظهر تأكيد النسخ داخلها، وعند إغلاقها يظهر المؤشر عند الحافة. يعطّل وضع التخفي حفظ المنسوخات الجديدة.
+على الحافة اليمنى أو اليسرى، اختر العرض العادي للبطاقات المربعة. اضغط على سهمَي التكبير لفتح المعاينة بجانب السجل أو إغلاقها.
+
+افتح اللوحة من أيقونة التطبيق بجانب الساعة أو بالضغط على Alt+C. فعّل مؤشر النسخ من إعدادات المظهر. غيّر شكل المؤشر لمعاينته. عند النسخ تظهر علامة خضراء عند نجاح الحفظ أو تنبيه برتقالي إذا تعذّر حفظ محتوى مدعوم بعد عدة محاولات. يعطّل وضع التخفي حفظ المنسوخات الجديدة.
 
 ### Fonts
 

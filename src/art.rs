@@ -28,6 +28,15 @@ thread_local!{
  /// dirty-rect and card clipping behave exactly as with fresh objects.
  static GDIP:std::cell::RefCell<(H,H,H,H,H)>=const{std::cell::RefCell::new((0,0,0,0,0))};
 }
+pub fn release_surface(dc:H){
+ GDIP.with(|c|{
+  let mut c=c.borrow_mut();
+  if c.0==dc && c.1!=0{
+   unsafe{GdipDeleteGraphics(c.1);}
+   c.0=0;c.1=0;
+  }
+ });
+}
 fn fill(dc:H,argb:u32,shape:impl FnOnce(H)){
  unsafe{
  GDIP.with(|c|{
@@ -35,7 +44,14 @@ fn fill(dc:H,argb:u32,shape:impl FnOnce(H)){
   if c.0!=dc{
    if c.1!=0{GdipDeleteGraphics(c.1);}
    c.0=dc;c.1=0;
-   if GdipCreateFromHDC(dc,&mut c.1)!=0{c.0=0;return}
+   // GDI+ inherits the initial HDC clip as an immutable limit.
+   // A partial first repaint must not constrain later frames.
+   if c.4==0{c.4=CreateRectRgn(0,0,0,0);}
+   let clipped=GetClipRgn(dc,c.4)==1;
+   if clipped{SelectClipRgn(dc,0);}
+   let status=GdipCreateFromHDC(dc,&mut c.1);
+   if clipped{SelectClipRgn(dc,c.4);}
+   if status!=0{c.0=0;return}
    GdipSetSmoothingMode(c.1,4);
   }
   if c.2==0&&GdipCreatePath(1,&mut c.2)!=0{return}

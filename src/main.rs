@@ -14,6 +14,7 @@ mod prefs;
 mod canvas;
 mod ui;
 mod uia;
+mod feedback;
 mod app;
 fn main() {
     unsafe { app::run() }

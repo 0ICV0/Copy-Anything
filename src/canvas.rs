@@ -37,7 +37,7 @@ impl Canvas {
             Some((dc,bmp,old,w,h,emoji)) if w==width&&h==height=>(dc,bmp,old,emoji),
             other=>{
                 if let Some((dc,bmp,old,_,_,emoji))=other{
-                    drop(emoji);SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);
+                    drop(emoji);crate::art::release_surface(dc);SelectObject(dc,old);DeleteObject(bmp);DeleteDC(dc);
                 }
                 let dc=CreateCompatibleDC(dest);
                 let bmp=CreateCompatibleBitmap(dest,width,height);
@@ -252,6 +252,19 @@ impl Canvas {
     }
     /// Logical width of `s` at the given size/weight/face (for token
     /// advances when drawing highlighted code).
+    pub fn wrapped_height(&self,text:&str,width:i32,size:i32,weight:i32)->i32{
+        let arabic=self.ui_arabic || text.chars().any(|c|matches!(c as u32,0x600..=0x6ff|0x750..=0x77f|0xfb50..=0xfdff));
+        let name=if arabic{crate::fonts::face(self.arabic)}else{"Segoe UI"};
+        let weight=if name.starts_with("thmanyah"){crate::fonts::weight(weight)}else{weight};
+        let mut r=R(0,0,self.px(width),0);
+        unsafe{
+            let f=cached_font((self.px(size)*self.scale as i32/100).max(8),weight,name);
+            let old=SelectObject(self.dc,f);
+            DrawTextW(self.dc,w(text).as_ptr(),-1,&mut r,0xc10|0x2000);
+            SelectObject(self.dc,old);
+        }
+        (r.3*96+self.dpi-1)/self.dpi
+    }
     pub fn measure(&mut self,s:&str,size:i32,weight:i32,name:&'static str)->i32{
         if s.is_empty(){return 0}
         let px=(self.px(size)*self.scale as i32/100).max(8);
@@ -361,7 +374,7 @@ impl Drop for Canvas{
             }else{false}
         });
         if !kept{
-            SelectObject(self.dc,self.old);DeleteObject(self.bmp);
+            crate::art::release_surface(self.dc);SelectObject(self.dc,self.old);DeleteObject(self.bmp);
             DeleteDC(self.dc);
         }
     }}

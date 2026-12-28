@@ -101,7 +101,7 @@ struct App {
     // panel geometry (window rect, region rect, edge, dpi) and beacon
     // geometry (rect, progress milli, edge, dpi, thickness). Unchanged
     // geometry skips SetWindowRgn/SetWindowPos and the repaint.
-    probe_ms:u32,pos_cache:Option<(R,R,usize,i32)>,beacon_cache:Option<(R,i32,usize,i32,usize)>,
+    probe_ms:u32,pos_cache:Option<(R,R,usize,i32,Option<R>)>,beacon_cache:Option<(R,i32,usize,i32,usize)>,
     // One 16ms frame clock (FRAME) drives blade spring, ui anims,
     // smooth scroll, press tracking, fast probe and beacon phases.
     frame_on:bool,anim_active:bool,scroll_active:bool,track_active:bool,beacon_hold:bool,
@@ -210,7 +210,7 @@ fn geometry(p:&Prefs,m:Monitor,dpi:i32,view:View)->R{
         View::Main if top=>((sw-px(60)).max(px(320)).min(px(1080)),px(320)),
         View::Main=>(px(270), (sh*p.height as i32/100).max(px(340))),
         View::Preview(_) if top=>(px(480),px(620)),
-        View::Preview(_)=>(px(750),(sh*p.height as i32/100).max(px(620))),
+        View::Preview(_)=>(px(722),(sh*p.height as i32/100).max(px(340))),
         View::Settings(_) if top=>((sw-px(60)).max(px(320)).min(px(1080)),px(320)),
         View::Settings(_)=>(px(292),px(590)),
         View::Tour(_)=>(px(380),px(480)),
@@ -544,7 +544,12 @@ impl App{
         let px=|n:i32|n*self.dpi/96;
         let r=R(px(logical.0),px(logical.1),px(logical.2),px(logical.3));
         // Unchanged window+region: skip SetWindowRgn/SetWindowPos.
-        let key=(self.rect,r,self.prefs.edge,self.dpi);
+        let fly=match self.u.view{
+            View::Preview(i) if self.prefs.edge!=2 && self.u.width>=552 && progress>=0.999=>
+                Some(crate::ui::flyout(&self.s,i,self.u.width,self.u.height,&self.prefs)),
+            _=>None,
+        };
+        let key=(self.rect,r,self.prefs.edge,self.dpi,fly);
         if self.pos_cache==Some(key){return}
         self.pos_cache=Some(key);self.beacon_cache=None;
         let d=(48*self.dpi/96).min(r.2-r.0).min(r.3-r.1).max(2);
@@ -558,6 +563,18 @@ impl App{
             _=>CreateRectRgn(r.0,r.1,r.2,(r.1+strip).min(r.3)),
         };
         CombineRgn(rounded,rounded,square,2);DeleteObject(square);
+        if let Some(f)=fly{
+            let sx=if self.prefs.edge==1{width-px(270)}else{0};
+            let shelf=CreateRectRgn(sx,0,sx+px(270),height);
+            CombineRgn(rounded,rounded,shelf,1);DeleteObject(shelf);
+            let inner=CreateRoundRectRgn(sx,0,sx+px(270)+1,height+1,d,d);
+            CombineRgn(rounded,rounded,inner,1);DeleteObject(inner);
+            let strip=if sx==0{0}else{width-px(24)};
+            let flat=CreateRectRgn(strip,0,strip+px(24),height);
+            CombineRgn(rounded,rounded,flat,2);DeleteObject(flat);
+            let pop=CreateRoundRectRgn(px(f.0),px(f.1),px(f.2)+1,px(f.3)+1,px(36),px(36));
+            CombineRgn(rounded,rounded,pop,2);DeleteObject(pop);
+        }
         if SetWindowRgn(self.h,rounded,1)==0{DeleteObject(rounded);}
         SetWindowPos(self.h,-1,x,y,width,height,0x10);
     }
@@ -644,6 +661,29 @@ impl App{
         if fg==0 || fg==self.h || fg==GetDesktopWindow() || fg==GetShellWindow() || GetWindowRect(fg,&mut r)==0{return false}
         let b=self.monitor.bounds;
         r.0<=b.0 && r.1<=b.1 && r.2>=b.2 && r.3>=b.3
+    }
+    unsafe fn copy_feedback(&mut self,saved:bool){
+        if self.u.demo || !self.prefs.beacon || self.prefs.pause ||
+           (self.prefs.fullscreen && self.is_fullscreen()){return}
+        self.display_feedback(saved,false);
+    }
+    unsafe fn display_feedback(&mut self,saved:bool,preview:bool){
+        // Show in a separate click-through window even while the panel is
+        // visible or moving. Leave the configured trigger and bar untouched.
+        let mut area=self.monitor.work;
+        if self.showing{
+            let gap=4*self.dpi/96;
+            match self.prefs.edge{
+                0=>area.0=self.rect.2+gap,
+                1=>area.2=self.rect.0-gap,
+                _=>area.1=self.rect.3+gap,
+            }
+            let min=108*self.dpi/96;
+            if area.2-area.0<min||area.3-area.1<min{area=self.monitor.work;}
+        }
+        if crate::feedback::show(area,self.prefs.edge,self.dpi,self.prefs.style,self.prefs.motion,saved){
+            if saved && !preview{self.sound(crate::rich::Sound::Beacon);}
+        }else if saved && !preview{self.flash()}
     }
     unsafe fn flash(&mut self){
         if self.beacon{
@@ -843,7 +883,7 @@ impl App{
             SetTimer(self.h,CAPTURE,120,0);return
         }
         match io::capture(self.h){
-            Ok(Some(card))=>{
+            Ok((Some(card),_))=>{
                 self.seen=seq;self.retries=0;self.incomplete=0;self.settling=false;
                 let key=capture_key(&card);
                 let bump=self.bump_at.unwrap_or_else(Instant::now);
@@ -853,13 +893,13 @@ impl App{
                     // Extend the window from this absorb, like
                     // upstream; keep the full file list as last_key.
                     self.last_at=Some(Instant::now());
-                    diag(&self.path,"capture absorbed");return
+                    diag(&self.path,"capture absorbed");self.copy_feedback(true);return
                 }
                 self.last_key=Some(key);self.last_at=Some(Instant::now());
                 self.insert(card);self.mark_copied(Some(0));
-                diag(&self.path,"captured");if self.prefs.beacon{self.flash()}
+                diag(&self.path,"captured");self.copy_feedback(true);
             }
-            Ok(None) if should_retry_incomplete(self.incomplete)=>{
+            Ok((None,_)) if should_retry_incomplete(self.incomplete)=>{
                 // Formats advertised but not readable yet (Explorer
                 // delay-render): retry after another settle window,
                 // at most MAX_INCOMPLETE_RETRIES times. seen stays
@@ -868,13 +908,14 @@ impl App{
                 diag(&self.path,&format!("capture incomplete retry {}",self.incomplete));
                 SetTimer(self.h,CAPTURE,SETTLE_MS,0);
             }
-            Ok(None)=>{
+            Ok((None,eligible))=>{
                 // Still nothing usable (empty/private/oversized):
                 // absorb this sequence so POLL does not re-read it
-                // every minute. No insert, no beacon.
+                // every minute. Only eligible formats get an amber notice.
                 self.seen=seq;self.retries=0;self.incomplete=0;
                 self.settling=false;self.bump_at=None;
-                diag(&self.path,"capture empty");
+                if eligible{self.copy_feedback(false);}
+                diag(&self.path,if eligible{"capture unavailable"}else{"capture skipped"});
             }
             Err(()) if self.retries<8=>{self.retries+=1;self.settling=true;SetTimer(self.h,CAPTURE,35,0);}
             _=>{self.retries=0;self.settling=false;self.bump_at=None;}
@@ -897,6 +938,7 @@ impl App{
         }
         self.seen=GetClipboardSequenceNumber();
         self.last_key=None;self.last_at=None;
+        self.copy_feedback(true);
         self.sound(crate::rich::Sound::Tap);
         if self.prefs.promote{
             if let Some(i)=self.s.cards.iter().position(|c|c.parts==card.parts){
@@ -924,7 +966,7 @@ impl App{
         keybd_event(86,0,0,0);keybd_event(86,0,2,0);
         if !ctrl{keybd_event(17,0,2,0)}
         self.hide();
-        if self.prefs.beacon{self.pending_beacon=true;SetTimer(self.h,INDICATOR,320,0);}
+        // Feedback started when the copy succeeded, independent of paste.
     }
     unsafe fn text(&mut self,s:String,paste:bool){self.send(Card::new(vec![Part::Text(s)]),paste)}
     unsafe fn drag(&mut self,a:Action){
@@ -1183,6 +1225,9 @@ impl App{
             if self.prefs.expiry>0{SetTimer(self.h,CLEAN,600000,0);}else{KillTimer(self.h,CLEAN);}
         }
         self.refresh_font();self.prefs_save();self.tray(1);self.probe_timer();self.layout();
+        if matches!(k,"groups.copyBeacon"|"groups.beaconStyle"){
+            if self.prefs.beacon{self.display_feedback(true,true)}else{crate::feedback::close()}
+        }
         // Distinct synthesized sounds (upstream): toggle on/off pitch,
         // plain tap for the rest. Turning sound off stays silent.
         if k=="behaviour.soundEffectsTitle"{self.sound(crate::rich::Sound::Toggle(self.prefs.sound));}
@@ -1232,6 +1277,7 @@ impl App{
                 else{self.toast(self.prefs.t("ca.selectTwo"))}
             }
             Deselect=>self.s.selected.clear(),
+            Preview(i) if self.u.view==View::Preview(i)=>self.act(Back),
             Preview(i)=>{self.sound(crate::rich::Sound::Card(true));self.navigate(View::Preview(i))},
             Copy(i)=>match self.s.payload(i){Some(c)=>{self.mark_copied(Some(i));self.send(c,false)}None=>self.mark_copied(None)},
             Pin(i)=>if let Some(c)=self.s.cards.get_mut(i){c.pin=!c.pin;let pin=c.pin;self.sound(crate::rich::Sound::Toggle(pin));self.s.collapsed=false;self.changed();
@@ -1271,10 +1317,12 @@ impl App{
               "position.edgePlacementTitle"=>self.prefs.edge=[0,2,1][i],
               "groups.panelHeight"=>self.prefs.height=[35,50,80][i],
               "groups.triggerPosition"=>self.prefs.trigger=i,
+              "groups.beaconStyle"=>self.prefs.style=i.min(3),
               "appearance.cardViewTitle"=>self.prefs.compact=i==1,
               _=>return
               }
               self.prefs_save();self.layout();self.probe_timer();self.tray(1);
+              if k=="groups.beaconStyle" && self.prefs.beacon{self.display_feedback(true,true)}
             }
             Slide(_)=>{},
             Collapse=>{self.u.focus=None;self.sound(crate::rich::Sound::Expand(!self.s.collapsed));self.s.collapsed=!self.s.collapsed;self.u.scroll=0;if self.prefs.motion{self.u.arm_flip();}}
@@ -1579,7 +1627,7 @@ impl App{
                 }
                 if settled{
                     self.anim=None;
-                    if opening{self.bar=false;self.redraw();}
+                    if opening{self.bar=false;self.redraw_force();}
                     else{self.show_bar();}
                 }
             }
@@ -1889,7 +1937,7 @@ impl App{
         let mut ps=[0isize;12];let ptr=ps.as_mut_ptr() as H;
         let dc=BeginPaint(self.h,ptr);let mut r=R::default();GetClientRect(self.h,&mut r);
         // Skip the frame when nothing changed since the last paint.
-        if dc!=0 && r.2>0 && r.3>0 && (self.force_paint||sig!=self.last_sig){
+        if dc!=0 && r.2>0 && r.3>0 && (self.anim.is_some()||self.force_paint||sig!=self.last_sig){
             let mut g=Canvas::new(dc,r.2,r.3,if self.beacon{96}else{self.dpi});
             g.blit=update;g.clip_phys(update);
             g.scale=self.prefs.scale;g.set_theme(self.prefs.theme);
@@ -2231,7 +2279,7 @@ pub unsafe fn run(){
         if !demo{RemoveClipboardFormatListener(h);UnregisterHotKey(h,1);crate::drop::unregister(h,app.drop_target);}
         app.tray(2);DestroyWindow(h);DeleteObject(app.edit_font);
     }
-    DestroyIcon(ico);io::clear_thumbnails();GdiplusShutdown(token);OleUninitialize();CloseHandle(mutex);
+    crate::feedback::close();DestroyIcon(ico);io::clear_thumbnails();GdiplusShutdown(token);OleUninitialize();CloseHandle(mutex);
 }
 #[cfg(test)]
 mod tests{
@@ -2306,10 +2354,42 @@ mod tests{
                 let mut g=Canvas::new(mem,a.u.width,a.u.height,96);
                 a.u.paint(&mut g,&a.prefs,&a.s);
             };
+            let old_edge=app.prefs.edge;
+            app.s.cards.insert(0,Card::new(vec![Part::Text("عند نسخ نص أو صورة تظهر بطاقة جديدة في السجل. اختر زر التكبير لمعاينة المحتوى كاملًا، ثم اضغط على زر النسخ للعودة إليه في أي وقت.".into())]));
+            for edge in [0,1]{
+                app.prefs.edge=edge;
+                for i in [0,1]{
+                    app.u.go(View::Preview(i));app.u.view_t=1.;app.u.width=722;app.u.height=540;
+                    paint(&mut app);
+                    let r=crate::ui::flyout(&app.s,i,722,540,&app.prefs);
+                    assert_eq!(r.2-r.0,440);
+                    assert_eq!(app.u.hit(P(r.0+120,270)),Body(i));
+                    assert!(app.u.hits.iter().any(|(rect,a)|*a==Copy(i)&&rect.0>=r.0&&rect.2<=r.2));
+                    let button=app.u.hits.iter().find(|(rect,a)|*a==Copy(i)&&rect.0>=r.0&&rect.2<=r.2).unwrap().0;
+                    assert!((button.1..button.3).any(|y|(button.0..button.2).any(|x|GetPixel(mem,x,y)&255>130)),"missing copy glyph {edge} {i} {button:?}");
+                    let card=app.u.hits.iter().find(|(_,a)|*a==Body(1)).unwrap().0;
+                    if i==0{
+                        assert_eq!(card.2-card.0,card.3-card.1);
+                        assert!((r.1+54..r.3-15).any(|y|(r.0+16..r.2-16).any(|x|GetPixel(mem,x,y)&255>130)),"missing text pixels");
+                    }
+                    if edge==0 && std::env::var_os("CA_PREVIEW").is_some(){
+                        let mut data=Vec::new();
+                        for y in 0..540{for x in 0..722{data.extend_from_slice(&GetPixel(mem,x,y).to_le_bytes()[..3])}}
+                        std::fs::write(format!("../work/fly{i}.rgb"),data).unwrap();
+                    }
+                }
+            }
+            app.s.cards.remove(0);app.prefs.edge=old_edge;app.u.go(View::Main);app.u.width=270;app.u.height=540;
             if std::env::var_os("CA_PREVIEW").is_some(){
+                for i in 0..5 {
+                    {let mut g=Canvas::new(mem,136,136,192);crate::feedback::draw(&mut g,i%4,i!=4);}
+                    let mut data=Vec::new();
+                    for y in 0..136{for x in 0..136{data.extend_from_slice(&GetPixel(mem,x,y).to_le_bytes()[..3])}}
+                    std::fs::write(format!("../work/pulse{i}.rgb"),data).unwrap();
+                }
                 println!("faces {:?}",crate::fonts::available());
                 for (i,view) in [View::Settings(1),View::Settings(0),View::Settings(2),View::Emoji(0),View::Main].into_iter().enumerate(){
-                    app.u.go(view);app.u.width=292;app.u.height=590;paint(&mut app);
+                    app.u.go(view);app.u.view_t=1.;app.u.width=292;app.u.height=590;paint(&mut app);
                     let mut data=Vec::new();
                     for y in 0..590{for x in 0..292{data.extend_from_slice(&GetPixel(mem,x,y).to_le_bytes()[..3])}}
                     std::fs::write(format!("../work/test{i}.rgb"),data).unwrap();

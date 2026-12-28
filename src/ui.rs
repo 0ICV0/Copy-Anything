@@ -611,7 +611,7 @@ impl Ui {
     }
     pub fn go(&mut self,v:View){
         if self.view==View::Main && v!=View::Main{self.main_scroll=self.scroll;}
-        self.view=v;self.scroll=if v==View::Main{self.main_scroll}else{0};self.scroll_target=0.;self.max=0;self.hover=Action::Idle;self.hits.clear();self.recording=false;self.menu=None;self.tour_phase=0.;
+        self.view=v;self.scroll=if v==View::Main{self.main_scroll}else{0};self.scroll_target=self.scroll as f64;self.max=0;self.hover=Action::Idle;self.hits.clear();self.recording=false;self.menu=None;self.tour_phase=0.;
         if v!=View::Main{self.focus=None}
         // View switch: content slides 8px and fades in on the spring.
         self.view_t=0.;self.view_v=0.;
@@ -809,18 +809,19 @@ impl Ui {
             View::Main=>f.history(),
             View::Settings(tab)=>f.settings(tab),
             View::Preview(i)=>{
-                if p.edge==2{f.preview(i);}
+                if p.edge==2 || w<552{f.preview(i);}
                 else{
-                    // Preview flyout beside the shelf: shelf stays at its
-                    // edge, preview opens inward; clicking another card
-                    // switches the preview, clicking the same pastes.
-                    let (shelf_x,prev_x)=if p.edge==1{(480,0)}else{(0,270)};
+                    let fly=flyout(s,i,w,h,p);
+                    let shelf_x=if p.edge==1{w-270}else{0};
                     let keep_scroll=f.u.scroll;let keep_max=f.u.max;
-                    f.w=270;f.ox=shelf_x;f.g.ox=shelf_x+dx;f.u.scroll=f.u.main_scroll;
-                    f.history();
-                    f.g.round(R(if p.edge==1{478}else{268},0,if p.edge==1{480}else{270},h),0,0x2a2a2a);
-                    f.w=480;f.ox=prev_x;f.g.ox=prev_x+dx;f.u.scroll=keep_scroll;f.u.max=keep_max;
-                    f.preview(i);
+                    f.w=270;f.ox=shelf_x;f.g.ox=shelf_x;f.u.view_offset=0;f.u.scroll=f.u.main_scroll;
+                    f.g.clip(R(0,0,270,h));f.history();f.g.restore();
+                    crate::art::release_surface(f.g.dc);
+                    unsafe{SelectClipRgn(f.g.dc,0);}
+                    f.g.clip_phys(f.g.blit);
+                    f.u.scroll=keep_scroll;f.u.max=keep_max;
+                    f.w=fly.2-fly.0;f.ox=fly.0;f.g.ox=fly.0+dx;f.u.view_offset=dx;
+                    if simple_preview(s,i){f.quick_preview(i,fly.1,fly.3)}else{f.preview(i)}
                 }
             }
             View::Emoji(k)=>f.emoji(k),
@@ -1068,7 +1069,8 @@ impl Frame<'_>{
             let sep=last_pin && !c.pin && !top;
             if sep{offset+=28;}
             last_pin=c.pin;
-            let ch=if top{h-start-12}else if p.compact{70}else if c.kind()==3{174}else if c.kind()==4{108}else{96}+if c.note.is_empty()&&c.name.is_empty()&&c.tags.is_empty(){0}else{22};
+            let ch=if top{h-start-12}else if p.compact{70}else if c.kind()==3{w-24}else if c.kind()==4{108}
+                else if let Some(Part::Text(t))=c.parts.first(){text_height(t,w-52,p.scale as i32,14,4).max(48)+42}else{96}+if c.note.is_empty()&&c.name.is_empty()&&c.tags.is_empty(){0}else{22};
             placed.push((i,offset,ch,sep));
             offset+=if top{228}else{ch+if p.compact{6}else{8}};
         }
@@ -1119,7 +1121,7 @@ impl Frame<'_>{
         let c=&self.s.cards[i];let p=self.p;
         let local=|a:i32,t:i32,z:i32,d:i32|if p.rtl(){R(b-z,y+t,b-a,y+d)}else{R(x+a,y+t,x+z,y+d)};
         let width=b-x;
-        let hover=matches!(self.u.hover,Body(j)|Select(j)|Preview(j)|Copy(j)|Pin(j)|Menu(j)|Remove(j) if i==j);
+        let hover=matches!(self.u.view,View::Preview(n) if n==i) || matches!(self.u.hover,Body(j)|Select(j)|Preview(j)|Copy(j)|Pin(j)|Menu(j)|Remove(j) if i==j);
         let rank=self.s.selected.iter().position(|&n|n==i);
         let rad=if p.compact{14}else{18};
         let drop_here=hover && self.u.drag.is_some_and(|j|j!=i) && matches!(c.kind(),3|4);
@@ -1131,7 +1133,7 @@ impl Frame<'_>{
         
         self.hit(R(x,y.max(start),b,h),Body(i));
         let kind=c.kind();
-        if kind!=3{self.g.clip(R(x+2,y+2,b-2,h-2));self.g.grain(r,(i as u32).wrapping_mul(2654435761)^0x51ab);self.g.restore();}
+        // Keep text cards free of decorative noise.
         let code_lang=match c.parts.first(){Some(crate::model::Part::Text(t)) if kind==1=>{let mut n=t.len().min(2048);while !t.is_char_boundary(n){n-=1}crate::rich::detect_code(&t[..n])},_=>None};
         let msg=if c.content_parts()>1{p.count(if kind==3{"images"}else{"files"},c.content_parts())}
             else if let Some(lang)=code_lang{lang.into()}
@@ -1146,14 +1148,15 @@ impl Frame<'_>{
         let base=h-if c.note.is_empty()&&c.name.is_empty()&&c.tags.is_empty(){0}else{22};
         let time=age_label(p,c.at);
         let meta=if c.count>1{format!("{time}  ×{}",c.count)}else if let Some(crate::model::Part::Text(t))=c.parts.first(){format!("{time} · {} {}",if t.is_ascii(){t.len()}else{t.chars().count()},p.t("ca.chars"))}else{time};
-        let size=(14*p.scale/100) as i32;
+        let size=14;
         match c.parts.first(){
             Some(crate::model::Part::Png(data))=>{
                 if compact{
                     self.g.image(local(7,7,65,base-y-7),data,10,false);
                     self.g.label(local(73,6,width-38,base-y-23),&c.label(),11,500,WHITE,self.align());
                 }else if c.parts.len()==1{
-                    self.g.image(R(x+5,y+5,b-5,base-32),data,14,false);
+                    self.g.round(R(x+5,y+5,b-5,base-32),14,0x0e0e0e);
+                    self.g.image(R(x+5,y+5,b-5,base-32),data,14,true);
                 }else{
                     let mid=(x+b)/2;let my=(y+base-26)/2;
                     for (j,part) in c.parts.iter().take(4).enumerate(){
@@ -1161,7 +1164,7 @@ impl Frame<'_>{
                         let a=if col!=self.rtl{x+5}else{mid+2};
                         let z=if col!=self.rtl{mid-2}else{b-5};
                         let t=if row{y+5}else{my+2};let d=if c.parts.len()<3{base-32}else if row{my-2}else{base-32};
-                        if let crate::model::Part::Png(bytes)=part{self.g.image(R(a,t,z,d),bytes,10,false)}
+                        if let crate::model::Part::Png(bytes)=part{self.g.image(R(a,t,z,d),bytes,10,true)}
                         else{self.g.glyph(R(a,t,z,d),"folderOpen",22,WHITE)}
                     }
                 }
@@ -1268,16 +1271,19 @@ impl Frame<'_>{
             else{self.g.glyph(a,"stack",14,WHITE)}
             if a.1>=start{self.hit(a,Select(i))}
         }
-        if y+7>=start && self.u.drag.is_none() {
+        let tools_y=base-y-37;
+        if y+tools_y>=start && self.u.drag.is_none() {
             let copied=self.u.copied==Some(i);
-            if hover || copied || focused{self.g.round(local(7,7,129,37),15,CHIP);}
+            if hover || copied || focused{self.g.round(local(7,tools_y,129,tools_y+30),15,CHIP);}
             for (j,(symbol,action)) in [("copy",Copy(i)),("pushPin",Pin(i)),("arrowsOutSimple",Preview(i)),("dotsSixVertical",Menu(i))].into_iter().enumerate(){
-                let a=8+j as i32*30;let rect=local(a,8,a+29,36);
+                let a=8+j as i32*30;let rect=local(a,tools_y+1,a+29,tools_y+29);
                 if hover || copied || focused{
                     if self.u.pressed==Some(action){self.g.round(rect,14,0x333333)}
-                    else if self.u.hover==action{self.g.round(rect,14,0x2e2e2e)}
+                    else if self.u.hover==action{self.g.round(rect,14,WHITE)}
                     let (sym,ink)=if copied && j==0{("check",0x4ade80)}else{(symbol,if c.pin && j==1{0xc6aaff}else{0xc7c7c7})};
-                    self.g.glyph(rect,sym,14,ink);
+                    let active=matches!(self.u.view,View::Preview(n) if n==i)&&j==2;
+                    if active{self.g.round(rect,14,WHITE)}
+                    self.g.glyph(rect,sym,14,if active || self.u.hover==action && self.u.pressed!=Some(action){0x111111}else{ink});
                 }
                 self.hit(rect,action)
             }
@@ -1562,6 +1568,37 @@ impl Frame<'_>{
     /// title+chip, color swatch with copy-on-click format rows, code
     /// with line numbers, file list); floating batch bar while a
     /// multi-selection exists.
+    fn quick_preview(&mut self,i:usize,top:i32,bottom:i32){
+        let c=&self.s.cards[i];let w=self.w;
+        let image=c.kind()==3;
+        let head=self.mirror(R(14,top+9,w-94,top+42));
+        self.g.label(head,&format!("{}   ·   {}",self.p.l(c.kind()),age_label(self.p,c.at)),13,600,MUTED,self.align());
+        let copy=self.mirror(R(w-44,top+10,w-12,top+42));
+        self.g.round(copy,16,CHIP);
+        self.icon(R(w-44,top+10,w-12,top+42),if self.u.copied==Some(i){"check"}else{"copy"},Copy(i));
+        self.icon(R(w-82,top+10,w-50,top+42),"x",Back);
+        let area=R(16,top+54,w-16,bottom-15);
+        self.hit(area,Body(i));
+        if image{
+            if let Part::Png(bytes)=&c.parts[0]{self.g.image(area,bytes,12,true)}
+        }else if let Part::Text(text)=&c.parts[0]{
+            let mut content:String=text.chars().take(50001).collect();
+            if content.chars().count()>50000{content.pop();content.push('…')}
+            let room=area.3-area.1;
+            let height=self.g.wrapped_height(&content,w-32,16,500)+6;
+            self.u.max=(height-room).max(0);
+            self.u.scroll=self.u.scroll.clamp(0,self.u.max);
+            let y=area.1-self.u.scroll;
+            self.g.clip(area);
+            self.g.label(R(16,y,w-16,y+height),&content,16,500,WHITE,4|self.align());
+            self.g.restore();
+            if height>room{
+                let len=(room*room/height).max(16);
+                let y=area.1+(room-len)*self.u.scroll/self.u.max;
+                self.g.round(self.mirror(R(w-7,y,w-4,y+len)),2,0x666666);
+            }
+        }
+    }
     fn preview(&mut self,i:usize){
         let (w,h,p)=(self.w,self.h,self.p);
         self.title(p.t("menu.preview"));
@@ -2123,3 +2160,34 @@ mod emoji_tests{
 
 }
 
+
+
+fn text_height(text:&str,width:i32,scale:i32,size:i32,limit:i32)->i32{
+    let cols=(width*180/(size*scale.max(1))).max(1);
+    let mut rows=1;
+    let mut col=0;
+    for c in text.chars().take(1024){
+        if c=='\n'{rows+=1;col=0}
+        else{if col>=cols{rows+=1;col=0}col+=1}
+        if rows>=limit{break}
+    }
+    rows*(size+6)*scale/100
+}
+fn simple_preview(s:&Shelf,i:usize)->bool{
+    s.selected.is_empty() && s.cards.get(i).is_some_and(|c|c.content_parts()==1 &&
+        match c.parts.first(){
+            Some(Part::Png(_))=>true,
+            Some(Part::Text(t))=>c.kind()==1 && crate::rich::detect_code(t).is_none(),
+            _=>false,
+        })
+}
+pub fn flyout(s:&Shelf,i:usize,w:i32,h:i32,p:&Prefs)->R{
+    let height=if simple_preview(s,i){
+        match &s.cards[i].parts[0]{
+            Part::Text(t)=>(text_height(t,w-314,p.scale as i32,16,30)+92).max(135),
+            _=>w-282+48,
+        }.min(h)
+    }else{h};
+    let x=if p.edge==1{0}else{282};let y=(h-height)/2;
+    R(x,y,x+w-282,y+height)
+}

@@ -229,7 +229,7 @@ unsafe fn format_names() -> Vec<String> {
     }
     out
 }
-unsafe fn read() -> Option<Card> {
+unsafe fn read(eligible:&mut bool) -> Option<Card> {
     let allow = fmt("CanIncludeInClipboardHistory");
     let flag = if IsClipboardFormatAvailable(allow) != 0 {
         let b = bytes(GetClipboardData(allow))?;
@@ -262,6 +262,10 @@ unsafe fn read() -> Option<Card> {
     if private(false, ignored, flag) || cloud_flag == Some(0) {
         return None;
     }
+    // A clipboard update is not necessarily a supported history item.
+    // Do not indicate private formats, empty updates or control-only formats.
+    *eligible = [13,15,8,17,2,fmt("PNG"),fmt("HTML Format"),fmt("FileNameW")]
+        .iter().any(|&f| f!=0 && IsClipboardFormatAvailable(f)!=0);
     if IsClipboardFormatAvailable(15) != 0 {
         let v = files(GetClipboardData(15));
         if !v.is_empty() {
@@ -425,13 +429,14 @@ unsafe fn read() -> Option<Card> {
     // No usable text: the image, if any, is the card.
     image()
 }
-pub unsafe fn capture(h: H) -> Result<Option<Card>, ()> {
+pub unsafe fn capture(h: H) -> Result<(Option<Card>,bool), ()> {
     if OpenClipboard(h) == 0 {
         return Err(());
     }
-    let c = read();
+    let mut eligible=false;
+    let c = read(&mut eligible);
     CloseClipboard();
-    Ok(c)
+    Ok((c,eligible))
 }
 pub fn dropbytes(paths: &[String]) -> Vec<u8> {
     let mut b = vec![0; 20];
