@@ -1,0 +1,1 @@
+Copy Anything is an independent Windows port in development. Based on Deepender25/Edge-Drop (main 0ce5c73), Apache License 2.0. Phosphor UI icons, translation strings, design tokens and behavior adapted for native Rust. No affiliation with the original author.

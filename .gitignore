@@ -1,0 +1,11 @@
+/target*/
+/assets/fonts/
+*.otf
+*.ttf
+*.woff*
+*.log
+*.exe
+*.pdb
+*.bin.tmp
+.env*
+/upstream/
