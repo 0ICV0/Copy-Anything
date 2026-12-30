@@ -27,6 +27,7 @@ pub enum Part {
 pub struct Card {
     pub parts: Vec<Part>,
     pub pin: bool,
+    pub mark: Option<(u32,u32)>,
     pub note: String,
     /// User-given name (label) shown on the card; empty = auto label.
     pub name: String,
@@ -48,14 +49,27 @@ pub struct Card {
     /// empty when unknown. Searchable, shown in preview, and reused
     /// as the staged drag/save file name.
     pub img_name: String,
+    /// Derived-once cache (upstream caches render/search keys per item
+    /// in a WeakMap): parts never change without refresh_derived(), so
+    /// paint, search and the FLIP slide read these instead of
+    /// re-hashing the content and re-deriving card text every frame.
+    /// Not persisted: decode re-derives them.
+    pub sig: u64,
+    /// Hash of note/name/tags/img_name, refreshed with the derived
+    /// cache so paint_sig never re-hashes card text per frame.
+    pub meta_sig: u64,
+    pub preview: String,
+    pub cached_label: String,
+    pub code_lang: Option<&'static str>,
+    pub text_chars: usize,
 }
 impl Card {
     pub fn new(parts: Vec<Part>) -> Self {
-        let title = Self::derive_title(&parts);
-        Self {
+        let mut c = Self {
             parts,
-            title,
+            title: None,
             pin: false,
+            mark: None,
             note: String::new(),
             name: String::new(),
             tags: Vec::new(),
@@ -63,7 +77,15 @@ impl Card {
             count: 1,
             img_source: 0,
             img_name: String::new(),
-        }
+            sig: 0,
+            meta_sig: 0,
+            preview: String::new(),
+            cached_label: String::new(),
+            code_lang: None,
+            text_chars: 0,
+        };
+        c.refresh_derived();
+        c
     }
     pub fn keep(&self) -> bool {
         self.pin || !self.note.is_empty() || !self.name.is_empty() || !self.tags.is_empty()
@@ -82,10 +104,48 @@ impl Card {
             _ => None,
         }).or_else(|| link_label(url))
     }
-    /// Re-derive the cached title after parts change in place
-    /// (extract/split), so it never describes a removed part.
-    pub fn refresh_title(&mut self) {
+    /// Re-derive every cached field after parts change in place
+    /// (extract/split/merge/plain/decode), so the cache never
+    /// describes a removed part. This is the one place card content
+    /// is hashed and card text is derived; paint only reads it.
+    pub fn refresh_meta(&mut self) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |b: &[u8]| {
+            for &x in b { h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3); }
+            h = (h ^ 0xff).wrapping_mul(0x100_0000_01b3);
+        };
+        mix(self.note.as_bytes());
+        mix(self.name.as_bytes());
+        mix(self.img_name.as_bytes());
+        for t in &self.tags { mix(t.as_bytes()); }
+        self.meta_sig = h;
+    }
+    pub fn refresh_derived(&mut self) {
+        self.refresh_meta();
         self.title = Self::derive_title(&self.parts);
+        self.sig = content_sig(&self.parts);
+        self.text_chars = match self.parts.first() {
+            Some(Part::Text(t)) => t.chars().count(),
+            _ => 0,
+        };
+        self.code_lang = match self.parts.first() {
+            Some(Part::Text(t)) if self.kind() == 1 => {
+                let mut n = t.len().min(2048);
+                while !t.is_char_boundary(n) { n -= 1 }
+                crate::rich::detect_code(&t[..n])
+            }
+            _ => None,
+        };
+        self.preview = match self.parts.first() {
+            Some(Part::Text(t)) => t.chars().take(400).collect(),
+            Some(Part::Html(h)) => {
+                let mut n = h.len().min(8192);
+                while !h.is_char_boundary(n) { n -= 1 }
+                crate::rich::html_to_text(&h[..n]).chars().take(400).collect()
+            }
+            _ => String::new(),
+        };
+        self.cached_label = Self::derive_label(&self.parts);
     }
     pub fn has_html(&self) -> bool {
         self.parts.iter().any(|p| matches!(p, Part::Html(_)))
@@ -97,11 +157,24 @@ impl Card {
     }
     /// Plain-text version: Html companions dropped.
     pub fn plain(&self) -> Card {
-        Card {
+        let mut c = Card {
             parts: self.parts.iter()
                 .filter(|p| !matches!(p, Part::Html(_))).cloned().collect(),
             ..self.clone()
-        }
+        };
+        // The cache must describe the filtered parts; the link title
+        // is kept as captured, as before.
+        let title = c.title.clone();
+        c.refresh_derived();
+        c.title = title;
+        c
+    }
+    /// Text, link and colour cards select together and merge into one
+    /// joined text; image and file cards stack as parts. The two
+    /// groups never mix in one selection (upstream stacks only
+    /// files/images; text cards could not be combined at all).
+    pub fn is_textual(&self) -> bool {
+        matches!(self.kind(), 1 | 2 | 5)
     }
     pub fn kind(&self) -> usize {
         match self.parts.first() {
@@ -119,21 +192,13 @@ impl Card {
             None => 0,
         }
     }
-    pub fn label(&self) -> String {
-        match self.parts.first() {
+    fn derive_label(parts: &[Part]) -> String {
+        match parts.first() {
             Some(Part::Png(p)) => {
-                if self.img_name.is_empty() {
-                    format!("{} × {}   ·   {} KB", dim(p, 16), dim(p, 20), p.len().div_ceil(1024))
-                } else {
-                    self.img_name.clone()
-                }
+                format!("{} × {}   ·   {} KB", dim(p, 16), dim(p, 20), p.len().div_ceil(1024))
             }
             Some(Part::PngRef(name)) => {
-                if self.img_name.is_empty() {
-                    format!("{} KB", blob_len(name).unwrap_or(0).div_ceil(1024))
-                } else {
-                    self.img_name.clone()
-                }
+                format!("{} KB", blob_len(name).unwrap_or(0).div_ceil(1024))
             }
             Some(Part::Text(s)) => s
                 .chars()
@@ -145,6 +210,20 @@ impl Card {
                 .chars().take(150).collect::<String>().replace(['\r', '\n'], " "),
             None => String::new(),
         }
+    }
+    /// Card label without allocating: the cached derivation, with a
+    /// known image file name (set after capture) overlaid.
+    pub fn label_ref(&self) -> &str {
+        if !self.img_name.is_empty()
+            && matches!(self.parts.first(), Some(Part::Png(_) | Part::PngRef(_)))
+        {
+            &self.img_name
+        } else {
+            &self.cached_label
+        }
+    }
+    pub fn label(&self) -> String {
+        self.label_ref().to_owned()
     }
     /// Multi-word AND search: every folded query word must appear
     /// somewhere in the note or any text/file part (words may be split
@@ -382,10 +461,27 @@ pub fn private(paused: bool, excluded: bool, allowed: Option<u32>) -> bool {
     paused || excluded || allowed == Some(0)
 }
 pub fn merge(cards: &[Card], ix: &[usize]) -> Option<Card> {
+    let textual = cards.get(*ix.first()?)?.is_textual();
     let mut c = Card::new(vec![]);
+    let mut texts: Vec<String> = Vec::new();
     for &i in ix {
         let a = cards.get(i)?;
-        if a.parts.iter().any(|p| matches!(p, Part::Text(_) | Part::Html(_))) || a.parts.len() + c.parts.len() > 10
+        if a.is_textual() != textual {
+            return None;
+        }
+        if textual {
+            // Join the plain text of each card in selection order;
+            // rich HTML companions do not survive a join.
+            let own: Vec<&str> = a.parts.iter().filter_map(|p| match p {
+                Part::Text(s) => Some(s.as_str()),
+                _ => None,
+            }).collect();
+            if own.is_empty() {
+                return None;
+            }
+            texts.push(own.join("\r\n"));
+        } else if a.parts.iter().any(|p| matches!(p, Part::Text(_) | Part::Html(_)))
+            || a.parts.len() + c.parts.len() > 10
         {
             return None;
         }
@@ -399,9 +495,22 @@ pub fn merge(cards: &[Card], ix: &[usize]) -> Option<Card> {
             }
             c.note.push_str(&a.note)
         }
-        c.parts.extend_from_slice(&a.parts);
+        if !textual {
+            c.parts.extend_from_slice(&a.parts);
+        }
     }
-    (!c.parts.is_empty()).then_some(c)
+    if textual {
+        if texts.is_empty() {
+            return None;
+        }
+        c.parts = vec![Part::Text(texts.join("\r\n\r\n"))];
+    }
+    if c.parts.is_empty() {
+        None
+    } else {
+        c.refresh_derived();
+        Some(c)
+    }
 }
 pub fn add(v: &mut Vec<Card>, mut c: Card, limit: usize) {
     if c.parts.is_empty() {
@@ -580,22 +689,21 @@ pub fn blob_len(name: &str) -> Option<usize> {
 pub fn valid_blob_name(name: &str) -> bool {
     blob_len(name).is_some()
 }
-/// Stable identity for one card across reorder/delete/filter, used by
-/// the shelf FLIP slide. Pin/note/name/tags are excluded so toggling
-/// them does not change identity; PNG bytes are sampled (head+tail)
-/// so identity never hashes megabytes per paint.
-pub fn card_id(c: &Card) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ c.at.wrapping_mul(0x9e37_79b9);
+/// Content signature of a card's parts, hashed once at capture/load
+/// (refresh_derived) and then read by paint_sig, card_id and the
+/// search fingerprint. Text/file/html hash in full; PNG bytes are
+/// sampled (head+tail+length) so a screenshot never hashes megabytes.
+pub fn content_sig(parts: &[Part]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes { h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3); }
         h = (h ^ 0xff).wrapping_mul(0x100_0000_01b3);
     };
-    mix(&c.count.to_le_bytes());
-    for p in &c.parts {
+    for p in parts {
         match p {
-            Part::Text(s) => { mix(b"T"); mix(s.as_bytes()); }
-            Part::File(s) => { mix(b"F"); mix(s.as_bytes()); }
-            Part::Html(s) => { mix(b"H"); mix(s.as_bytes()); }
+            Part::Text(s) => { mix(b"T"); mix(&s.len().to_le_bytes()); mix(s.as_bytes()); }
+            Part::File(s) => { mix(b"F"); mix(&s.len().to_le_bytes()); mix(s.as_bytes()); }
+            Part::Html(s) => { mix(b"H"); mix(&s.len().to_le_bytes()); mix(s.as_bytes()); }
             Part::PngRef(n) => { mix(b"R"); mix(n.as_bytes()); }
             Part::Png(b) => {
                 mix(b"P");
@@ -606,6 +714,14 @@ pub fn card_id(c: &Card) -> u64 {
         }
     }
     h
+}
+/// Stable identity for one card across reorder/delete/filter, used by
+/// the shelf FLIP slide. Pin/note/name/tags are excluded so toggling
+/// them does not change identity. O(1): the content hash is cached.
+pub fn card_id(c: &Card) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325 ^ c.at.wrapping_mul(0x9e37_79b9);
+    let h = (h ^ c.count as u64).wrapping_mul(0x100_0000_01b3);
+    (h ^ c.sig).wrapping_mul(0x100_0000_01b3)
 }
 pub fn encode(v: &[Card]) -> Vec<u8> {
     encode_ext(v, &|_| None)
@@ -626,9 +742,14 @@ pub fn encode_ext(v: &[Card], external: &dyn Fn(&[u8]) -> Option<String>) -> Vec
             _ => false,
         })
     });
-    let mut b = if referenced { b"EDR4".to_vec() } else { b"EDR3".to_vec() };
+    let marked=v.iter().any(|c|c.mark.is_some());
+    let mut b = if marked { b"EDR5".to_vec() } else if referenced { b"EDR4".to_vec() } else { b"EDR3".to_vec() };
     for c in v {
         b.push(c.pin.into());
+        if marked{
+            let (start,end)=c.mark.unwrap_or_default();
+            b.extend(start.to_le_bytes());b.extend(end.to_le_bytes());
+        }
         b.extend(c.at.to_le_bytes());
         b.extend(c.count.to_le_bytes());
         bytes(&mut b, c.note.as_bytes());
@@ -693,7 +814,8 @@ pub fn decode_partial(mut b: &[u8]) -> (Vec<Card>, bool) {
         take(b, n as usize)
     }
     let magic = take(&mut b, 4);
-    let v3 = magic == Some(&b"EDR3"[..]) || magic == Some(&b"EDR4"[..]);
+    let v5=magic==Some(&b"EDR5"[..]);
+    let v3 = v5 || magic == Some(&b"EDR3"[..]) || magic == Some(&b"EDR4"[..]);
     let v2 = v3 || magic == Some(&b"EDR2"[..]);
     if !v2 && magic != Some(&b"EDR1"[..]) {
         return (vec![], false);
@@ -701,6 +823,10 @@ pub fn decode_partial(mut b: &[u8]) -> (Vec<Card>, bool) {
     let mut v = vec![];
     while !b.is_empty() {
         let Some(pin) = take(&mut b, 1).map(|x| x[0] != 0) else { return (v, false) };
+        let mark=if v5{
+            let (Some(a),Some(z))=(num(&mut b),num(&mut b)) else{return (v,false)};
+            (a<z && z<=2_000_000).then_some((a,z))
+        }else{None};
         let Some(at) = take(&mut b, 8).and_then(|x| x.try_into().ok()).map(u64::from_le_bytes) else { return (v, false) };
         let Some(count) = num(&mut b) else { return (v, false) };
         let Some(note) = bytes(&mut b).and_then(|x| String::from_utf8(x.to_vec()).ok()) else { return (v, false) };
@@ -747,7 +873,7 @@ pub fn decode_partial(mut b: &[u8]) -> (Vec<Card>, bool) {
         }
         let mut card = Card {
             parts,
-            pin,
+            pin,mark,
             note,
             name,
             tags,
@@ -756,8 +882,14 @@ pub fn decode_partial(mut b: &[u8]) -> (Vec<Card>, bool) {
             title: None,
             img_source,
             img_name,
+            sig: 0,
+            meta_sig: 0,
+            preview: String::new(),
+            cached_label: String::new(),
+            code_lang: None,
+            text_chars: 0,
         };
-        card.refresh_title();
+        card.refresh_derived();
         v.push(card);
     }
     (v, true)
@@ -1041,6 +1173,7 @@ mod tests {
         }
         v[4].pin = true;
         v[5].note = "مهم".into();
+        v[5].refresh_meta();
         trim(&mut v, 3);
         assert_eq!(v.len(), 3);
         assert!(v[1].pin && v[2].keep());
@@ -1095,6 +1228,7 @@ mod tests {
         let mut c = Card::new(vec![Part::Text("x".into())]);
         c.name = "مشروع".into();
         c.tags = parse_tags("#عمل, مهم عمل; قهوة");
+        c.refresh_meta();
         assert_eq!(c.tags, vec!["عمل", "مهم", "قهوة"]);
         assert!(c.keep() && c.matches("مشروع") && c.matches("قهوه"));
         let back = decode(&encode(&[c.clone()])).unwrap();
@@ -1116,6 +1250,7 @@ mod tests {
         let mut c = Card::new(vec![Part::Png(vec![1, 2, 3])]);
         c.img_source = 2;
         c.img_name = "cat photo.png".into();
+        c.refresh_meta();
         assert_eq!(c.label(), "cat photo.png");
         assert!(c.matches("cat"));
         assert_eq!(decode(&encode(&[c.clone()])).unwrap(), vec![c]);
@@ -1210,7 +1345,38 @@ mod tests {
         assert_eq!(card_id(&c), id);
         let mut d = c.clone();
         d.parts = vec![Part::Png(vec![2u8; 5000])];
+        d.refresh_derived();
         assert_ne!(card_id(&d), id);
+    }
+    #[test]
+    fn derived_cache_matches_card_text() {
+        let big = "fn main() {\n".to_string() + &"    println!(\"x\");\n".repeat(200) + "}";
+        let c = Card::new(vec![Part::Text(big.clone())]);
+        assert_eq!(c.text_chars, big.chars().count());
+        assert_eq!(c.preview.chars().count(), 400);
+        assert_eq!(c.code_lang, Some("Rust"));
+        assert_eq!(c.label_ref(), c.label());
+        // Same content, same signature; different content, different.
+        assert_eq!(Card::new(vec![Part::Text(big.clone())]).sig, c.sig);
+        assert_ne!(Card::new(vec![Part::Text(big + " ")]).sig, c.sig);
+        // Html-only card: preview/label come from the stripped text.
+        let h = Card::new(vec![Part::Html("<p>أهلا <b>بالعالم</b></p>".into())]);
+        assert_eq!(h.preview, "أهلا بالعالم");
+        assert_eq!(h.label_ref(), "أهلا بالعالم");
+        // plain() re-derives for the filtered parts, keeps the title.
+        let rich = Card::new(vec![
+            Part::Text("https://example.org/a".into()),
+            Part::Html("<a href=\"https://example.org/a\">عنوان</a>".into()),
+        ]);
+        let plain = rich.plain();
+        assert_ne!(plain.sig, rich.sig);
+        assert_eq!(plain.title, rich.title);
+        assert_eq!(plain.preview, "https://example.org/a");
+        // Image file name set after capture overlays the cached label.
+        let mut img = Card::new(vec![Part::Png(vec![0u8; 2048])]);
+        assert!(img.label_ref().ends_with("KB"));
+        img.img_name = "cat photo.png".into();
+        assert_eq!(img.label_ref(), "cat photo.png");
     }
 
 }

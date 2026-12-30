@@ -11,7 +11,7 @@ pub fn ws(s: &[u16]) -> String {
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct R(pub i32, pub i32, pub i32, pub i32);
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct P(pub i32, pub i32);
 #[repr(C)]
 pub struct WC(
@@ -26,6 +26,11 @@ pub struct WC(
     pub W,
     pub W,
 );
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+/// SYSTEM_POWER_STATUS: ACLineStatus 0=offline(battery) 1=online
+/// 255=unknown; SystemStatusFlag bit0 = battery saver on.
+pub struct PowerStatus(pub u8, pub u8, pub u8, pub u8, pub u32, pub u32);
 #[repr(C)]
 pub struct Blob(pub u32, pub H);
 #[repr(C)]
@@ -44,7 +49,7 @@ pub struct Format(pub u16, pub H, pub u32, pub i32, pub u32);
 #[repr(C)]
 pub struct Medium(pub u32, pub H, pub H);
 #[link(name = "kernel32")]
-extern "system" { pub fn GetUserDefaultLocaleName(name: *mut u16, size: i32) -> i32; }
+extern "system" { pub fn GetUserDefaultLocaleName(name: *mut u16, size: i32) -> i32; pub fn GetSystemPowerStatus(s: *mut PowerStatus) -> i32; }
 /// Map a BCP-47 locale ("ar-EG", "zh-Hant-TW") to a LANG index; unknown -> English (6).
 pub fn map_locale(loc:&str)->usize{
     let l=loc.to_ascii_lowercase();
@@ -78,7 +83,8 @@ extern "system" {
         i: H,
         p: H,
     ) -> H;
-    pub fn SetProcessDPIAware() -> i32;
+    pub fn SetProcessDpiAwarenessContext(ctx: H) -> i32;
+    pub fn IsZoomed(h: H) -> i32;
     pub fn LoadCursorW(i: H, n: H) -> H;
     pub fn LoadImageW(i: H, n: W, t: u32, x: i32, y: i32, f: u32) -> H;
     pub fn ShowWindow(h: H, c: i32) -> i32; pub fn IsWindowVisible(h: H) -> i32;
@@ -113,6 +119,7 @@ extern "system" {
     pub fn SetCapture(h: H) -> H;
     pub fn ReleaseCapture() -> i32;
     pub fn SetWindowRgn(h: H, r: H, b: i32) -> i32;
+    pub fn SetLayeredWindowAttributes(h: H, key: u32, alpha: u8, flags: u32) -> i32;
     pub fn CreatePopupMenu() -> H;
     pub fn AppendMenuW(m: H, f: u32, id: H, s: W) -> i32;
     pub fn TrackPopupMenu(m: H, f: u32, x: i32, y: i32, r: i32, h: H, p: H) -> i32;

@@ -1,8 +1,9 @@
 //! UI Automation provider: the shelf root plus one fragment element
 //! per visible card/button, with Invoke, Toggle, RangeValue, Value
 //! (search boxes), SelectionItem (cards, filters, tabs, picks),
-//! ExpandCollapse, Text + TextRange, ScrollItem (children) and
-//! Selection, Scroll, Window (root) patterns,
+//! ExpandCollapse, Text + TextRange, ScrollItem, GridItem and
+//! TableItem (children) and Selection, Scroll, Window, Grid, Table
+//! and Transform (root) patterns,
 //! AutomationFocusChanged and
 //! AutomationPropertyChanged events. Hand-rolled COM vtables: no
 //! dependencies, and zero work until a UIA client is listening (the
@@ -37,6 +38,11 @@ pub const EXPAND_MSG: u32 = 0x8017;
 pub const WINDOW_MSG: u32 = 0x8018;
 /// Posted on ScrollItem ScrollIntoView (same params as INVOKE_MSG).
 pub const SCROLL_ITEM_MSG: u32 = 0x8019;
+/// Posted on Transform Move/Resize (root); (mode, x, y) queued in
+/// `take_transform` (0 = move to x/y, 1 = resize to width/height).
+pub const TRANSFORM_MSG: u32 = 0x801a;
+/// Posted on Transform Move/Resize (root); (mode, x, y) queued in
+/// `take_transform` (0 = move to x/y, 1 = resize to width/height).
 
 /// One visible card/button in a snapshot. `rect` is screen pixels,
 /// `hit` indexes the host's current hit list, `kind` is a UIA
@@ -69,6 +75,8 @@ pub struct Elem {
     pub text: Option<String>,
     /// ScrollItem pattern (cards inside the scrollable shelf).
     pub scroll_item: bool,
+    /// GridItem/TableItem cell (row, column), 0-based, for cards.
+    pub grid: Option<(i32, i32)>,
 }
 /// Root Scroll pattern state: percents (-1 = axis not scrollable)
 /// and view sizes as a percent of the whole content.
@@ -92,6 +100,7 @@ struct State {
     pending_select: Option<(usize, u64, i32)>,
     pending_scroll: Option<(f64, f64)>,
     pending_expand: Option<(usize, u64, i32)>,
+    pending_transform: Option<(i32, f64, f64)>,
     scroll: ScrollInfo,
 }
 static STATE: Mutex<State> = Mutex::new(State {
@@ -104,6 +113,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     pending_select: None,
     pending_scroll: None,
     pending_expand: None,
+    pending_transform: None,
     scroll: ScrollInfo::NONE,
 });
 /// Drain a queued RangeValue SetValue: (hit, generation, value).
@@ -130,6 +140,30 @@ pub fn take_expand() -> Option<(usize, u64, i32)> {
 }
 /// Pure Scroll percent for one axis (unit-tested): -1 when the
 /// content fits, else scroll/max as 0..=100.
+/// Drain a queued Transform Move/Resize: (mode, x, y).
+pub fn take_transform() -> Option<(i32, f64, f64)> {
+    STATE.lock().unwrap().pending_transform.take()
+}
+/// Grid dimensions from card cells (unit-tested): (rows, columns),
+/// (0, 0) when no card is visible.
+pub fn grid_dims(elems: &[Elem]) -> (i32, i32) {
+    let mut dims = (0, 0);
+    for e in elems {
+        if let Some((r, c)) = e.grid {
+            dims.0 = dims.0.max(r + 1);
+            dims.1 = dims.1.max(c + 1);
+        }
+    }
+    dims
+}
+/// Index of the element at a grid cell, if any (unit-tested).
+pub fn grid_item(elems: &[Elem], row: i32, col: i32) -> Option<usize> {
+    elems.iter().position(|e| e.grid == Some((row, col)))
+}
+/// Drain a queued Transform Move/Resize: (mode, x, y).
+/// Grid dimensions from card cells (unit-tested): (rows, columns),
+/// (0, 0) when no card is visible.
+/// Index of the element at a grid cell, if any (unit-tested).
 pub fn scroll_pct(scroll: i32, max: i32) -> f64 {
     if max <= 0 {
         -1.0
@@ -181,6 +215,11 @@ const IID_SCROLL: Guid = Guid(0xb38b8077, 0x1fc3, 0x42a5, [0x8c, 0xae, 0xd4, 0x0
 const IID_WINDOW: Guid = Guid(0x987df77b, 0xdb06, 0x4d77, [0x8f, 0x8a, 0x86, 0xa9, 0xc3, 0xbb, 0x90, 0xb9]);
 const IID_TEXT_RANGE: Guid = Guid(0x5347ad7b, 0xc355, 0x46f8, [0xaf, 0xf5, 0x90, 0x90, 0x33, 0x58, 0x2f, 0x63]);
 const IID_TEXT: Guid = Guid(0x3589c92c, 0x63f3, 0x4367, [0x99, 0xbb, 0xad, 0xa6, 0x53, 0xb7, 0x7c, 0xf2]);
+const IID_GRID: Guid = Guid(0xb17d6187, 0x0907, 0x464b, [0xa1, 0x68, 0x0e, 0xf1, 0x7a, 0x15, 0x72, 0xb1]);
+const IID_GRID_ITEM: Guid = Guid(0xd02541f1, 0xfb81, 0x4d64, [0xae, 0x32, 0xf5, 0x20, 0xf8, 0xa6, 0xdb, 0xd1]);
+const IID_TABLE: Guid = Guid(0x9c860395, 0x97b3, 0x490a, [0xb5, 0x2a, 0x85, 0x8c, 0xc2, 0x2a, 0xf1, 0x66]);
+const IID_TABLE_ITEM: Guid = Guid(0xb9734fa6, 0x771f, 0x4d78, [0x9c, 0x90, 0x25, 0x17, 0x99, 0x93, 0x49, 0xcd]);
+const IID_TRANSFORM: Guid = Guid(0x6829ddc4, 0x4f91, 0x4ffa, [0xb8, 0x6f, 0xbd, 0x3e, 0x29, 0x87, 0xcb, 0x4c]);
 const E_POINTER: i32 = -2147467261;
 const E_NOINTERFACE: i32 = -2147467262;
 const ROOT: usize = usize::MAX;
@@ -372,8 +411,9 @@ pub fn publish(hwnd: H, elems: Vec<Elem>, scroll: ScrollInfo) -> u64 {
 /// Pure pattern availability (unit-tested): 10000 Invoke,
 /// 10015 Toggle, 10003 RangeValue, 10002 Value,
 /// 10010 SelectionItem, 10005 ExpandCollapse, 10014 Text,
-/// 10017 ScrollItem. (Root Selection 10001, Scroll 10004 and
-/// Window 10009 are separate.)
+/// 10017 ScrollItem, 10007 GridItem, 10013 TableItem. (Root
+/// Selection 10001, Scroll 10004, Window 10009, Grid 10006,
+/// Table 10012 and Transform 10016 are separate.)
 #[allow(clippy::too_many_arguments)]
 pub fn pattern_for(
     id: i32,
@@ -384,6 +424,7 @@ pub fn pattern_for(
     expand: bool,
     text: bool,
     scroll_item: bool,
+    grid: bool,
 ) -> bool {
     match id {
         10000 => true,
@@ -394,6 +435,7 @@ pub fn pattern_for(
         10005 => expand,
         10014 => text,
         10017 => scroll_item,
+        10007 | 10013 => grid,
         _ => false,
     }
 }
@@ -554,17 +596,63 @@ struct ScrollItemVtbl {
     release: unsafe extern "system" fn(*mut Provider) -> u32,
     scroll_into_view: unsafe extern "system" fn(*mut Provider) -> i32,
 }
+struct GridVtbl {
+    qi: unsafe extern "system" fn(*mut Provider, *const Guid, *mut H) -> i32,
+    addref: unsafe extern "system" fn(*mut Provider) -> u32,
+    release: unsafe extern "system" fn(*mut Provider) -> u32,
+    get_item: unsafe extern "system" fn(*mut Provider, i32, i32, *mut H) -> i32,
+    row_count: unsafe extern "system" fn(*mut Provider, *mut i32) -> i32,
+    column_count: unsafe extern "system" fn(*mut Provider, *mut i32) -> i32,
+}
+struct GridItemVtbl {
+    qi: unsafe extern "system" fn(*mut Provider, *const Guid, *mut H) -> i32,
+    addref: unsafe extern "system" fn(*mut Provider) -> u32,
+    release: unsafe extern "system" fn(*mut Provider) -> u32,
+    row: unsafe extern "system" fn(*mut Provider, *mut i32) -> i32,
+    column: unsafe extern "system" fn(*mut Provider, *mut i32) -> i32,
+    row_span: unsafe extern "system" fn(*mut Provider, *mut i32) -> i32,
+    column_span: unsafe extern "system" fn(*mut Provider, *mut i32) -> i32,
+    containing_grid: unsafe extern "system" fn(*mut Provider, *mut H) -> i32,
+}
+struct TableVtbl {
+    qi: unsafe extern "system" fn(*mut Provider, *const Guid, *mut H) -> i32,
+    addref: unsafe extern "system" fn(*mut Provider) -> u32,
+    release: unsafe extern "system" fn(*mut Provider) -> u32,
+    row_headers: unsafe extern "system" fn(*mut Provider, *mut H) -> i32,
+    column_headers: unsafe extern "system" fn(*mut Provider, *mut H) -> i32,
+    major: unsafe extern "system" fn(*mut Provider, *mut i32) -> i32,
+}
+struct TableItemVtbl {
+    qi: unsafe extern "system" fn(*mut Provider, *const Guid, *mut H) -> i32,
+    addref: unsafe extern "system" fn(*mut Provider) -> u32,
+    release: unsafe extern "system" fn(*mut Provider) -> u32,
+    row_header_items: unsafe extern "system" fn(*mut Provider, *mut H) -> i32,
+    column_header_items: unsafe extern "system" fn(*mut Provider, *mut H) -> i32,
+}
+struct TransformVtbl {
+    qi: unsafe extern "system" fn(*mut Provider, *const Guid, *mut H) -> i32,
+    addref: unsafe extern "system" fn(*mut Provider) -> u32,
+    release: unsafe extern "system" fn(*mut Provider) -> u32,
+    move_: unsafe extern "system" fn(*mut Provider, f64, f64) -> i32,
+    resize: unsafe extern "system" fn(*mut Provider, f64, f64) -> i32,
+    rotate: unsafe extern "system" fn(*mut Provider, f64) -> i32,
+    can_move: unsafe extern "system" fn(*mut Provider, *mut i32) -> i32,
+    can_resize: unsafe extern "system" fn(*mut Provider, *mut i32) -> i32,
+    can_rotate: unsafe extern "system" fn(*mut Provider, *mut i32) -> i32,
+}
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct UiaPoint {
     x: f64,
     y: f64,
 }
-/// Nine interface slots: Simple, Fragment, FragmentRoot (root) or
+/// Twelve interface slots: Simple, Fragment, FragmentRoot (root) or
 /// Invoke (child), Toggle/RangeValue, Value, SelectionItem (child)
 /// or Selection (root), ExpandCollapse (child) or Scroll (root),
-/// Text (child) or Window (root), ScrollItem (child). QI hands out
-/// base+8..+64; methods recover the base by subtracting the offset.
+/// Text (child) or Window (root), ScrollItem (child), Grid (root)
+/// or GridItem (child), Table (root) or TableItem (child),
+/// Transform (root). QI hands out base+8..+88; methods recover the
+/// base by subtracting the offset.
 #[repr(C)]
 struct Provider {
     simple: *const SimpleVtbl,
@@ -576,6 +664,9 @@ struct Provider {
     seventh: *const ExpandVtbl,
     eighth: *const TextVtbl,
     ninth: *const ScrollItemVtbl,
+    tenth: *const GridVtbl,
+    eleventh: *const TableVtbl,
+    twelfth: *const TransformVtbl,
     refs: AtomicI32,
     hwnd: H,
     index: usize,
@@ -613,6 +704,17 @@ impl Provider {
                 &TEXT_VTBL
             },
             ninth: &SCROLL_ITEM_VTBL,
+            tenth: if index == ROOT {
+                &GRID_VTBL
+            } else {
+                &GRID_ITEM_VTBL as *const GridItemVtbl as *const GridVtbl
+            },
+            eleventh: if index == ROOT {
+                &TABLE_VTBL
+            } else {
+                &TABLE_ITEM_VTBL as *const TableItemVtbl as *const TableVtbl
+            },
+            twelfth: &TRANSFORM_VTBL,
             refs: AtomicI32::new(1),
             hwnd,
             index,
@@ -648,6 +750,18 @@ unsafe extern "system" fn qi(p: *mut Provider, iid: *const Guid, out: *mut H) ->
         48
     } else if same(&*iid, &IID_WINDOW) && (*p).index == ROOT {
         56
+    } else if same(&*iid, &IID_GRID) && (*p).index == ROOT {
+        72
+    } else if same(&*iid, &IID_TABLE) && (*p).index == ROOT {
+        80
+    } else if same(&*iid, &IID_TRANSFORM) && (*p).index == ROOT {
+        88
+    } else if same(&*iid, &IID_GRID) && (*p).index == ROOT {
+        72
+    } else if same(&*iid, &IID_TABLE) && (*p).index == ROOT {
+        80
+    } else if same(&*iid, &IID_TRANSFORM) && (*p).index == ROOT {
+        88
     } else if (*p).index != ROOT
         && (same(&*iid, &IID_TOGGLE)
             || same(&*iid, &IID_RANGE)
@@ -655,7 +769,9 @@ unsafe extern "system" fn qi(p: *mut Provider, iid: *const Guid, out: *mut H) ->
             || same(&*iid, &IID_SELECTION_ITEM)
             || same(&*iid, &IID_EXPAND)
             || same(&*iid, &IID_TEXT)
-            || same(&*iid, &IID_SCROLL_ITEM))
+            || same(&*iid, &IID_SCROLL_ITEM)
+            || same(&*iid, &IID_GRID_ITEM)
+            || same(&*iid, &IID_TABLE_ITEM))
     {
         // Only hand out the pattern the element actually has.
         let elems = STATE.lock().unwrap().elems.clone();
@@ -667,6 +783,10 @@ unsafe extern "system" fn qi(p: *mut Provider, iid: *const Guid, out: *mut H) ->
             Some(e) if same(&*iid, &IID_EXPAND) && e.expand.is_some() => 48,
             Some(e) if same(&*iid, &IID_TEXT) && e.text.is_some() => 56,
             Some(e) if same(&*iid, &IID_SCROLL_ITEM) && e.scroll_item => 64,
+            Some(e) if same(&*iid, &IID_GRID_ITEM) && e.grid.is_some() => 72,
+            Some(e) if same(&*iid, &IID_TABLE_ITEM) && e.grid.is_some() => 80,
+            Some(e) if same(&*iid, &IID_GRID_ITEM) && e.grid.is_some() => 72,
+            Some(e) if same(&*iid, &IID_TABLE_ITEM) && e.grid.is_some() => 80,
             _ => return E_NOINTERFACE,
         }
     } else {
@@ -700,6 +820,15 @@ unsafe extern "system" fn qi_eighth(p: *mut Provider, iid: *const Guid, out: *mu
 unsafe extern "system" fn qi_ninth(p: *mut Provider, iid: *const Guid, out: *mut H) -> i32 {
     qi(base(p, 64), iid, out)
 }
+unsafe extern "system" fn qi_tenth(p: *mut Provider, iid: *const Guid, out: *mut H) -> i32 {
+    qi(base(p, 72), iid, out)
+}
+unsafe extern "system" fn qi_eleventh(p: *mut Provider, iid: *const Guid, out: *mut H) -> i32 {
+    qi(base(p, 80), iid, out)
+}
+unsafe extern "system" fn qi_twelfth(p: *mut Provider, iid: *const Guid, out: *mut H) -> i32 {
+    qi(base(p, 88), iid, out)
+}
 unsafe extern "system" fn addref(p: *mut Provider) -> u32 {
     (*p).refs.fetch_add(1, Ordering::Relaxed) as u32 + 1
 }
@@ -726,6 +855,15 @@ unsafe extern "system" fn addref_eighth(p: *mut Provider) -> u32 {
 }
 unsafe extern "system" fn addref_ninth(p: *mut Provider) -> u32 {
     addref(base(p, 64))
+}
+unsafe extern "system" fn addref_tenth(p: *mut Provider) -> u32 {
+    addref(base(p, 72))
+}
+unsafe extern "system" fn addref_eleventh(p: *mut Provider) -> u32 {
+    addref(base(p, 80))
+}
+unsafe extern "system" fn addref_twelfth(p: *mut Provider) -> u32 {
+    addref(base(p, 88))
 }
 unsafe extern "system" fn release(p: *mut Provider) -> u32 {
     let n = (*p).refs.fetch_sub(1, Ordering::Relaxed) - 1;
@@ -758,6 +896,15 @@ unsafe extern "system" fn release_eighth(p: *mut Provider) -> u32 {
 unsafe extern "system" fn release_ninth(p: *mut Provider) -> u32 {
     release(base(p, 64))
 }
+unsafe extern "system" fn release_tenth(p: *mut Provider) -> u32 {
+    release(base(p, 72))
+}
+unsafe extern "system" fn release_eleventh(p: *mut Provider) -> u32 {
+    release(base(p, 80))
+}
+unsafe extern "system" fn release_twelfth(p: *mut Provider) -> u32 {
+    release(base(p, 88))
+}
 unsafe extern "system" fn provider_options(_p: *mut Provider, out: *mut i32) -> i32 {
     if out.is_null() {
         return E_POINTER;
@@ -776,6 +923,9 @@ unsafe extern "system" fn pattern(p: *mut Provider, id: i32, out: *mut H) -> i32
             10001 => Some(40),
             10004 => Some(48),
             10009 => Some(56),
+            10006 => Some(72),
+            10012 => Some(80),
+            10016 => Some(88),
             _ => None,
         };
         if let Some(offset) = offset {
@@ -796,10 +946,11 @@ unsafe extern "system" fn pattern(p: *mut Provider, id: i32, out: *mut H) -> i32
                 e.expand.is_some(),
                 e.text.is_some(),
                 e.scroll_item,
+                e.grid.is_some(),
             )
         })
         .unwrap_or_default();
-    if pattern_for(id, flags.0, flags.1, flags.2, flags.3, flags.4, flags.5, flags.6) {
+    if pattern_for(id, flags.0, flags.1, flags.2, flags.3, flags.4, flags.5, flags.6, flags.7) {
         (*p).refs.fetch_add(1, Ordering::Relaxed);
         let offset = match id {
             10000 => 16,
@@ -808,6 +959,8 @@ unsafe extern "system" fn pattern(p: *mut Provider, id: i32, out: *mut H) -> i32
             10005 => 48,
             10014 => 56,
             10017 => 64,
+            10007 => 72,
+            10013 => 80,
             _ => 24,
         };
         *out = (p as usize + offset) as H;
@@ -865,12 +1018,22 @@ unsafe fn selection_array(hwnd: H, gen: u64) -> H {
     }
     sa
 }
+/// Empty SAFEARRAY of providers (Table/TableItem headers: the shelf
+/// has no header row/column).
+unsafe fn empty_array() -> H {
+    SafeArrayCreateVector(VT_UNKNOWN, 0, 0)
+}
+fn array_variant(sa: H) -> Variant {
+    Variant { vt: VT_UNKNOWN | 0x2000, r1: 0, r2: 0, r3: 0, val: sa, pad: 0 }
+}
+/// Empty SAFEARRAY of providers (Table/TableItem headers: the shelf
+/// has no header row/column).
 /// Pure property table for the root (unit-tested).
 pub fn prop_kind(id: i32) -> Option<&'static str> {
     Some(match id {
-        30005 => "Copy Anything",
-        30011 => "CopyAnythingShelf",
-        30012 => "CopyAnything",
+        30005 => "Copy Everything",
+        30011 => "CopyEverythingShelf",
+        30012 => "CopyEverything",
         30024 => "Win32",
         30004 => "window",
         _ => return None,
@@ -905,6 +1068,19 @@ unsafe extern "system" fn property(p: *mut Provider, id: i32, out: *mut Variant)
             30037 => boolean(true), // IsSelectionPatternAvailable
             30034 => boolean(true), // IsScrollPatternAvailable
             30044 => boolean(true), // IsWindowPatternAvailable
+            30030 => boolean(true), // IsGridPatternAvailable
+            30038 => boolean(true), // IsTablePatternAvailable
+            30042 => boolean(true), // IsTransformPatternAvailable
+            30062 => i4(grid_dims(&snapshot().2).0),
+            30063 => i4(grid_dims(&snapshot().2).1),
+            30081 | 30082 => array_variant(empty_array()),
+            // RowOrColumnMajor: cards stack vertically (row-major)
+            // unless the grid is a single row (top dock).
+            30083 => i4(if grid_dims(&snapshot().2).0 <= 1 && grid_dims(&snapshot().2).1 > 1 { 1 } else { 0 }),
+            30087 | 30088 => boolean(true),  // Transform CanMove/CanResize
+            30089 => boolean(false), // Transform CanRotate
+            // RowOrColumnMajor: cards stack vertically (row-major)
+            // unless the grid is a single row (top dock).
             30053 => r8(scroll_state().h_pct),
             30054 => r8(scroll_state().h_view),
             30055 => r8(scroll_state().v_pct),
@@ -941,7 +1117,7 @@ unsafe extern "system" fn property(p: *mut Provider, id: i32, out: *mut Variant)
         30003 => i4(e.kind),
         30005 => bstr(&e.name),
         30011 => bstr(&e.id),
-        30012 => bstr(if e.kind == 50007 { "CopyAnythingCard" } else { "CopyAnythingButton" }),
+        30012 => bstr(if e.kind == 50007 { "CopyEverythingCard" } else { "CopyEverythingButton" }),
         30004 => bstr(localized_type(e.kind)),
         30024 => bstr("Win32"),
         30013 if !e.help.is_empty() => bstr(&e.help),
@@ -958,6 +1134,17 @@ unsafe extern "system" fn property(p: *mut Provider, id: i32, out: *mut Variant)
         30040 => boolean(e.text.is_some()),
         30041 => boolean(e.toggle.is_some()),
         30043 => boolean(e.value.is_some()),
+        30029 => boolean(e.grid.is_some()), // IsGridItemPatternAvailable
+        30039 => boolean(e.grid.is_some()), // IsTableItemPatternAvailable
+        30042 => boolean(false),            // IsTransformPatternAvailable
+        30064 => match e.grid { Some((r, _)) => i4(r), None => empty() },
+        30065 => match e.grid { Some((_, c)) => i4(c), None => empty() },
+        30066 | 30067 => match e.grid { Some(_) => i4(1), None => empty() },
+        30068 => match e.grid {
+            Some(_) => Variant { vt: VT_UNKNOWN, r1: 0, r2: 0, r3: 0, val: Provider::new((*p).hwnd, ROOT, (*p).gen) as H, pad: 0 },
+            None => empty(),
+        },
+        30084 | 30085 => match e.grid { Some(_) => array_variant(empty_array()), None => empty() },
         30070 => match e.expand {
             Some(on) => i4(if on { 1 } else { 0 }),
             None => empty(),
@@ -1928,6 +2115,110 @@ unsafe extern "system" fn text_supported_selection(_p: *mut Provider, out: *mut 
     0
 }
 
+unsafe extern "system" fn grid_get_item(p: *mut Provider, row: i32, col: i32, out: *mut H) -> i32 {
+    let p = base(p, 72);
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = match grid_item(&snapshot().2, row, col) {
+        Some(i) => Provider::new((*p).hwnd, i, (*p).gen) as H,
+        None => 0,
+    };
+    0
+}
+unsafe extern "system" fn grid_row_count(_p: *mut Provider, out: *mut i32) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = grid_dims(&snapshot().2).0;
+    0
+}
+unsafe extern "system" fn grid_column_count(_p: *mut Provider, out: *mut i32) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = grid_dims(&snapshot().2).1;
+    0
+}
+unsafe fn grid_part(p: *mut Provider, out: *mut i32, part: usize) -> i32 {
+    let p = base(p, 72);
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let (_, _, elems) = snapshot();
+    *out = match elems.get((*p).index).and_then(|e| e.grid) {
+        Some((r, c)) => [r, c, 1, 1][part],
+        None => 0,
+    };
+    0
+}
+unsafe extern "system" fn grid_item_row(p: *mut Provider, out: *mut i32) -> i32 {
+    grid_part(p, out, 0)
+}
+unsafe extern "system" fn grid_item_column(p: *mut Provider, out: *mut i32) -> i32 {
+    grid_part(p, out, 1)
+}
+unsafe extern "system" fn grid_item_row_span(p: *mut Provider, out: *mut i32) -> i32 {
+    grid_part(p, out, 2)
+}
+unsafe extern "system" fn grid_item_column_span(p: *mut Provider, out: *mut i32) -> i32 {
+    grid_part(p, out, 3)
+}
+unsafe extern "system" fn grid_item_containing(p: *mut Provider, out: *mut H) -> i32 {
+    let p = base(p, 72);
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = Provider::new((*p).hwnd, ROOT, (*p).gen) as H;
+    0
+}
+unsafe extern "system" fn table_headers(_p: *mut Provider, out: *mut H) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = empty_array();
+    0
+}
+unsafe extern "system" fn table_major(_p: *mut Provider, out: *mut i32) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let dims = grid_dims(&snapshot().2);
+    *out = if dims.0 <= 1 && dims.1 > 1 { 1 } else { 0 };
+    0
+}
+unsafe fn queue_transform(p: *mut Provider, mode: i32, x: f64, y: f64) -> i32 {
+    let p = base(p, 88);
+    STATE.lock().unwrap().pending_transform = Some((mode, x, y));
+    PostMessageW((*p).hwnd, TRANSFORM_MSG, 0, (*p).gen as H);
+    0
+}
+unsafe extern "system" fn transform_move(p: *mut Provider, x: f64, y: f64) -> i32 {
+    queue_transform(p, 0, x, y)
+}
+unsafe extern "system" fn transform_resize(p: *mut Provider, w: f64, h: f64) -> i32 {
+    queue_transform(p, 1, w, h)
+}
+unsafe extern "system" fn transform_rotate(_p: *mut Provider, _degrees: f64) -> i32 {
+    -2147467263 // E_NOTIMPL: the shelf does not rotate
+}
+unsafe fn transform_flag(out: *mut i32, v: i32) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = v;
+    0
+}
+unsafe extern "system" fn transform_can_move(_p: *mut Provider, out: *mut i32) -> i32 {
+    transform_flag(out, 1)
+}
+unsafe extern "system" fn transform_can_resize(_p: *mut Provider, out: *mut i32) -> i32 {
+    transform_flag(out, 1)
+}
+unsafe extern "system" fn transform_can_rotate(_p: *mut Provider, out: *mut i32) -> i32 {
+    transform_flag(out, 0)
+}
+
 static SIMPLE_VTBL: SimpleVtbl = SimpleVtbl {
     qi,
     addref,
@@ -2044,6 +2335,50 @@ static SCROLL_ITEM_VTBL: ScrollItemVtbl = ScrollItemVtbl {
     release: release_ninth,
     scroll_into_view: scroll_item_into_view,
 };
+static GRID_VTBL: GridVtbl = GridVtbl {
+    qi: qi_tenth,
+    addref: addref_tenth,
+    release: release_tenth,
+    get_item: grid_get_item,
+    row_count: grid_row_count,
+    column_count: grid_column_count,
+};
+static GRID_ITEM_VTBL: GridItemVtbl = GridItemVtbl {
+    qi: qi_tenth,
+    addref: addref_tenth,
+    release: release_tenth,
+    row: grid_item_row,
+    column: grid_item_column,
+    row_span: grid_item_row_span,
+    column_span: grid_item_column_span,
+    containing_grid: grid_item_containing,
+};
+static TABLE_VTBL: TableVtbl = TableVtbl {
+    qi: qi_eleventh,
+    addref: addref_eleventh,
+    release: release_eleventh,
+    row_headers: table_headers,
+    column_headers: table_headers,
+    major: table_major,
+};
+static TABLE_ITEM_VTBL: TableItemVtbl = TableItemVtbl {
+    qi: qi_eleventh,
+    addref: addref_eleventh,
+    release: release_eleventh,
+    row_header_items: table_headers,
+    column_header_items: table_headers,
+};
+static TRANSFORM_VTBL: TransformVtbl = TransformVtbl {
+    qi: qi_twelfth,
+    addref: addref_twelfth,
+    release: release_twelfth,
+    move_: transform_move,
+    resize: transform_resize,
+    rotate: transform_rotate,
+    can_move: transform_can_move,
+    can_resize: transform_can_resize,
+    can_rotate: transform_can_rotate,
+};
 
 /// WM_GETOBJECT handler; Some(lresult) only for UiaRootObjectId (-25).
 pub unsafe fn get_object(hwnd: H, wparam: H, lparam: H) -> Option<H> {
@@ -2063,14 +2398,27 @@ pub unsafe fn get_object(hwnd: H, wparam: H, lparam: H) -> Option<H> {
 mod tests {
     use super::*;
     fn elem(x: i32) -> Elem {
-        Elem { name: "n".into(), id: "i".into(), kind: 50000, rect: [x, 0, x + 10, 10], hit: 0, status: String::new(), help: String::new(), toggle: None, range: None, focused: false, value: None, selected: None, pos: None, expand: None, text: None, scroll_item: false }
+        Elem { name: "n".into(), id: "i".into(), kind: 50000, rect: [x, 0, x + 10, 10], hit: 0, status: String::new(), help: String::new(), toggle: None, range: None, focused: false, value: None, selected: None, pos: None, expand: None, text: None, scroll_item: false, grid: None }
     }
     #[test]
     fn uia_properties_named() {
-        assert_eq!(prop_kind(30005), Some("Copy Anything"));
-        assert_eq!(prop_kind(30011), Some("CopyAnythingShelf"));
+        assert_eq!(prop_kind(30005), Some("Copy Everything"));
+        assert_eq!(prop_kind(30011), Some("CopyEverythingShelf"));
         assert_eq!(prop_kind(99999), None);
         assert_eq!(localized_type(50007), "list item");
+    }
+    #[test]
+    fn grid_dims_and_item_lookup() {
+        let mut a = elem(0);
+        a.grid = Some((0, 0));
+        let mut b = elem(20);
+        b.grid = Some((2, 0));
+        let c = elem(40);
+        let elems = vec![a, b, c];
+        assert_eq!(grid_dims(&elems), (3, 1));
+        assert_eq!(grid_item(&elems, 2, 0), Some(1));
+        assert_eq!(grid_item(&elems, 1, 0), None);
+        assert_eq!(grid_dims(&[]), (0, 0));
     }
     #[test]
     fn navigation_walks_children() {
@@ -2084,20 +2432,23 @@ mod tests {
     }
     #[test]
     fn toggle_range_patterns_and_snap() {
-        assert!(pattern_for(10000, false, false, false, false, false, false, false));
-        assert!(pattern_for(10015, true, false, false, false, false, false, false));
-        assert!(!pattern_for(10015, false, true, false, false, false, false, false));
-        assert!(pattern_for(10003, false, true, false, false, false, false, false));
-        assert!(!pattern_for(10003, true, false, false, false, false, false, false));
-        assert!(pattern_for(10002, false, false, true, false, false, false, false));
-        assert!(!pattern_for(10002, false, false, false, true, false, false, false));
-        assert!(pattern_for(10010, false, false, false, true, false, false, false));
-        assert!(!pattern_for(10010, true, true, true, false, false, false, false));
-        assert!(pattern_for(10005, false, false, false, false, true, false, false));
-        assert!(!pattern_for(10005, true, true, true, true, false, true, true));
-        assert!(pattern_for(10014, false, false, false, false, false, true, false));
-        assert!(pattern_for(10017, false, false, false, false, false, false, true));
-        assert!(!pattern_for(10017, false, false, false, false, true, true, false));
+        assert!(pattern_for(10000, false, false, false, false, false, false, false, false));
+        assert!(pattern_for(10015, true, false, false, false, false, false, false, false));
+        assert!(!pattern_for(10015, false, true, false, false, false, false, false, false));
+        assert!(pattern_for(10003, false, true, false, false, false, false, false, false));
+        assert!(!pattern_for(10003, true, false, false, false, false, false, false, false));
+        assert!(pattern_for(10002, false, false, true, false, false, false, false, false));
+        assert!(!pattern_for(10002, false, false, false, true, false, false, false, false));
+        assert!(pattern_for(10010, false, false, false, true, false, false, false, false));
+        assert!(!pattern_for(10010, true, true, true, false, false, false, false, false));
+        assert!(pattern_for(10005, false, false, false, false, true, false, false, false));
+        assert!(!pattern_for(10005, true, true, true, true, false, true, true, false));
+        assert!(pattern_for(10014, false, false, false, false, false, true, false, false));
+        assert!(pattern_for(10017, false, false, false, false, false, false, true, false));
+        assert!(pattern_for(10007, false, false, false, false, false, false, false, true));
+        assert!(pattern_for(10013, false, false, false, false, false, false, false, true));
+        assert!(!pattern_for(10007, true, true, true, true, true, true, true, false));
+        assert!(!pattern_for(10017, false, false, false, false, true, true, false, false));
         let r = [0.0, 100.0, 50.0, 5.0, 10.0];
         assert_eq!(snap_range(r, 52.0), 50.0);
         assert_eq!(snap_range(r, 53.0), 55.0);

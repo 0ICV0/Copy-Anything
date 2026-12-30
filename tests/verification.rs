@@ -64,6 +64,7 @@ fn encrypted_snapshot_survives_restart() {
     let message = "ملف تجريبي test@local 🔖";
     let mut c = Card::new(vec![Part::Text(message.into())]);
     c.note = "إحصاء".into();
+    c.refresh_meta();
     c.pin = true;
     let mut v = vec![c];
     assert!(io::store(&p, &v));
@@ -71,6 +72,7 @@ fn encrypted_snapshot_survives_restart() {
     assert!(!raw.windows(message.len()).any(|x| x == message.as_bytes()));
     assert_eq!(io::load(&p), Some(v.clone()));
     v[0].note = "التحديث".into();
+    v[0].refresh_meta();
     assert!(io::store(&p, &v));
     assert_eq!(io::load(&p), Some(v));
     fs::write(&p, &raw[..raw.len() / 2]).unwrap();

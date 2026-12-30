@@ -1,4 +1,4 @@
-// Generated from Deepender25/Edge-Drop translations (Apache-2.0), with Copy Anything branding.
+// Generated from Deepender25/Edge-Drop translations (Apache-2.0), with Copy Everything branding.
 pub const LANG:&[(&str,[&str;14])]=&[
 ("ar",["الكل","نص","روابط","صور","ملفات","البحث في السجل...","الإعدادات","إغلاق","نسخ","مثبّت","تثبيت","إلغاء التثبيت","حذف","مسح"]),
 ("bn",["সব","টেক্সট","লিংক","ছবি","ফাইল","ইতিহাস অনুসন্ধান...","সেটিংস","বন্ধ করুন","কপি","পিন করা","পিন করুন","আনপিন করুন","মুছুন","পরিষ্কার করুন"]),

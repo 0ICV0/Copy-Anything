@@ -8,7 +8,7 @@ pub struct Prefs {
     pub hover:bool, pub pause:bool, pub fullscreen:bool, pub promote:bool,
     pub forget:bool, pub motion:bool, pub compact:bool, pub beacon:bool,
     pub hint:bool, pub sound:bool, pub style:usize, pub scale:usize, pub limit:usize,
-    pub expiry:usize, pub mods:u32, pub key:u32, pub theme:usize, pub launch:bool, pub lang_system:bool,
+    pub expiry:usize, pub mods:u32, pub key:u32, pub theme:usize, pub glass_style:usize, pub glass_amount:usize, pub launch:bool, pub lang_system:bool,
     /// Chosen-display fingerprint (upstream stickDisplayWorkArea +
     /// scale): survives Windows reassigning display order/IDs after a
     /// reboot or replug, unlike the bare monitor index. Zero = unset.
@@ -23,7 +23,7 @@ impl Default for Prefs {
     fn default()->Self { Self{
         font_id:0,lang:0,edge:0,monitor:0,align:50,align_h:50,trigger:1,height:50,zone:25,thickness:3,delay:0,
         hover:true,pause:false,fullscreen:true,promote:true,forget:false,motion:true,
-        compact:false,beacon:true,hint:false,sound:true,style:0,scale:100,limit:250,expiry:0,mods:1,key:67,theme:0,launch:true,lang_system:true,
+        compact:false,beacon:true,hint:false,sound:true,style:4,scale:100,limit:250,expiry:0,mods:1,key:67,theme:0,glass_style:2,glass_amount:35,launch:true,lang_system:true,
         display_work:[0;4],display_bounds:[0;4],display_primary:false,display_dpi:0,
         onboarding:0,seen_version:0,
     }}
@@ -34,8 +34,26 @@ pub const SECTIONS:[&[&str];3]=[
       "behaviour.clearUnpinnedTitle","behaviour.capacityTitle","behaviour.autoDeleteTitle","tray.tour","whatsnew","tray.quit"],
     &["position.edgePlacementTitle","groups.alignment","groups.panelHeight","groups.displayMonitor",
       "groups.triggerPosition","groups.hoverZoneLength","groups.triggerThickness","position.edgeLocationHintTitle"],
-    &["theme","font","groups.textSize","appearance.cardViewTitle","groups.copyBeacon","groups.beaconStyle","motion","behaviour.soundEffectsTitle"]
+    &["theme","glass.style","glass.amount","groups.textSize","font","appearance.cardViewTitle","groups.copyBeacon","groups.beaconStyle","motion","behaviour.soundEffectsTitle"]
 ];
+/// Appearance modes (v0.4.24): exactly three, nothing else.
+/// 0 = original Edge-Drop dark, 1 = clean light, 2 = Glass (its own
+/// mode, not a layer over a colour theme). The coloured themes
+/// (Mocha/Dracula/Nord, old values 2..=4) are gone.
+pub const THEME_DARK:usize=0;
+pub const THEME_LIGHT:usize=1;
+pub const THEME_GLASS:usize=2;
+/// Migrate a saved theme value. Settings version 3 introduced Glass
+/// as value 2; in version <=2 values 2..=4 were the coloured themes,
+/// which land on the nearest remaining mode (dark) instead of
+/// silently becoming Glass.
+pub fn migrate_theme(value:i64,settings_version:i64)->usize{
+    match value{
+        1=>THEME_LIGHT,
+        2 if settings_version>=3=>THEME_GLASS,
+        _=>THEME_DARK,
+    }
+}
 pub fn cycle(val:&mut usize,choices:&[usize],back:bool) {
     let i=choices.iter().position(|v| v==val).unwrap_or(0);
     *val=choices[(i+if back{choices.len()-1}else{1})%choices.len()];
@@ -49,6 +67,17 @@ pub fn valid_hotkey(mods:u32, key:u32)->bool{
     let plain=(65..=90).contains(&key)||(48..=57).contains(&key)||key==32
         ||(96..=105).contains(&key)||(186..=192).contains(&key)||(219..=222).contains(&key);
     fkey || plain && mods!=0
+}
+/// Upstream default toggle shortcut (Alt+C); the recorder's reset
+/// chip shows only while the current shortcut differs from it.
+pub const DEFAULT_MODS:u32=1;
+pub const DEFAULT_KEY:u32=67;
+/// Modifier prefix label ("Ctrl+Alt+") in upstream badge order; the
+/// recorder shows it live with a trailing ellipsis while recording.
+pub fn mods_label(mods:u32)->String{
+    let mut s=String::new();
+    for (m,p) in [(2,"Ctrl+"),(1,"Alt+"),(4,"Shift+"),(8,"Win+")] {if mods&m!=0{s.push_str(p)}}
+    s
 }
 pub fn key_name(key:u32)->String{
     match key {
@@ -77,7 +106,7 @@ impl Prefs {
         self.display_dpi=dpi;
     }
     pub fn rtl(&self)->bool{matches!(LANG[self.lang].0,"ar"|"he"|"fa")}
-    pub fn t(&self,k:&str)->&'static str{if k=="font"{tr(self.lang,"ca.fontTitle")}else if k=="theme"{tr(self.lang,"ca.theme")}else if k=="launch"{tr(self.lang,"behaviour.launchAtLoginTitle")}else if k=="whatsnew"{tr(self.lang,"header.whatsNew")}else{tr(self.lang,k)}}
+    pub fn t(&self,k:&str)->&'static str{if k.starts_with("glass."){crate::glass_labels::tr(self.lang,k)}else if k=="font"{tr(self.lang,"ca.fontTitle")}else if k=="theme"{tr(self.lang,"ca.theme")}else if k=="launch"{tr(self.lang,"behaviour.launchAtLoginTitle")}else if k=="whatsnew"{tr(self.lang,"header.whatsNew")}else{tr(self.lang,k)}}
     pub fn l(&self,k:usize)->&'static str{LANG[self.lang].1[k]}
     pub fn local<'a>(&self,ar:&'a str,en:&'a str)->&'a str{if self.lang==0{ar}else{en}}
     pub fn count(&self,k:&str,n:usize)->String{
@@ -88,8 +117,7 @@ impl Prefs {
         self.t(&format!("count.{k}.{f}")).replace("{count}",&n.to_string())
     }
     pub fn shortcut(&self)->String{
-        let mut s=String::new();
-        for (m,p) in [(2,"Ctrl+"),(1,"Alt+"),(4,"Shift+"),(8,"Win+")] {if self.mods&m!=0{s.push_str(p)}}
+        let mut s=mods_label(self.mods);
         s.push_str(&key_name(self.key));s
     }
     pub fn value(&self,k:&str)->String{
@@ -118,12 +146,14 @@ impl Prefs {
             "groups.triggerThickness"=>format!("{} px",self.thickness),
             "position.edgeLocationHintTitle"=>yes(self.hint),
             "appearance.cardViewTitle"=>self.t(if self.compact{"appearance.compactRows"}else{"appearance.modernCards"}).into(),
+            "glass.amount"=>format!("{}%",self.glass_amount),
+            "glass.style"=>self.t(["glass.regular","glass.clear","glass.thick"][self.glass_style.min(2)]).into(),
             "groups.textSize"=>format!("{}%",self.scale),
             "groups.copyBeacon"=>yes(self.beacon),
-            "groups.beaconStyle"=>self.t(["appearance.logoStyle","appearance.tickStyle","appearance.copyStyle","appearance.sparkleStyle"][self.style]).into(),
+             "groups.beaconStyle"=>(if self.lang==0{["الشعار","أيقونة النسخ","أيقونة اللصق","كلمة نسخ","تم النسخ"]}else{["Logo","Copy icon","Paste icon","Copy word","Copied word"]})[self.style.min(4)].into(),
             "behaviour.soundEffectsTitle"=>yes(self.sound),
             "font"=>crate::fonts::name(self.font_id,self.lang==0).into(),
-            "theme"=>tr(self.lang,["ca.themeDark","ca.themeLight","ca.themeMidnight","ca.themeForest","ca.themeRose"][self.theme.min(4)]).into(),
+            "theme"=>match self.theme{THEME_LIGHT=>tr(self.lang,"ca.themeLight").into(),THEME_GLASS=>"Glass".into(),_=>tr(self.lang,"ca.themeDark").into()},
             "motion"=>yes(self.motion),
             _=>"›".into()
         }
@@ -133,20 +163,20 @@ impl Prefs {
         // discards the rest (partial merge over defaults on parse).
         // Signed values: displays left of/above the primary have
         // negative coordinates.
-        let v:[i64;43]=[self.lang as i64,self.edge as i64,self.monitor as i64,self.align as i64,self.trigger as i64,self.height as i64,self.zone as i64,self.thickness as i64,self.delay as i64,
+        let v:[i64;45]=[self.lang as i64,self.edge as i64,self.monitor as i64,self.align as i64,self.trigger as i64,self.height as i64,self.zone as i64,self.thickness as i64,self.delay as i64,
          self.hover as i64,self.pause as i64,self.fullscreen as i64,self.promote as i64,self.forget as i64,
          self.motion as i64,self.compact as i64,self.beacon as i64,self.hint as i64,self.sound as i64,
-         self.style as i64,self.scale as i64,self.limit as i64,self.expiry as i64,self.mods as i64,self.key as i64,self.font_id as i64,2,self.theme as i64,self.launch as i64,self.align_h as i64,self.lang_system as i64,
+         self.style as i64,self.scale as i64,self.limit as i64,self.expiry as i64,self.mods as i64,self.key as i64,self.font_id as i64,3,self.theme as i64,self.launch as i64,self.align_h as i64,self.lang_system as i64,
          self.display_work[0] as i64,self.display_work[1] as i64,self.display_work[2] as i64,self.display_work[3] as i64,
          self.display_bounds[0] as i64,self.display_bounds[1] as i64,self.display_bounds[2] as i64,self.display_bounds[3] as i64,
-         self.display_primary as i64,self.display_dpi as i64,self.onboarding as i64,self.seen_version as i64];
-        const NAMES:[&str;43]=["lang","edge","monitor","align","trigger","height","zone","thickness","delay","hover","pause","fullscreen","promote","forget","motion","compact","beacon","hint","sound","style","scale","limit","expiry","mods","key","font","version","theme","launch","align_h","lang_system","display_work_x","display_work_y","display_work_r","display_work_b","display_bounds_x","display_bounds_y","display_bounds_r","display_bounds_b","display_primary","display_dpi","onboarding","seen_version"];
+         self.display_primary as i64,self.display_dpi as i64,self.onboarding as i64,self.seen_version as i64,self.glass_style as i64,self.glass_amount as i64];
+        const NAMES:[&str;45]=["lang","edge","monitor","align","trigger","height","zone","thickness","delay","hover","pause","fullscreen","promote","forget","motion","compact","beacon","hint","sound","style","scale","limit","expiry","mods","key","font","version","theme","launch","align_h","lang_system","display_work_x","display_work_y","display_work_r","display_work_b","display_bounds_x","display_bounds_y","display_bounds_r","display_bounds_b","display_primary","display_dpi","onboarding","seen_version","glass_style","glass_amount"];
         NAMES.iter().zip(v).map(|(n,x)|format!("{n}={x}")).collect::<Vec<_>>().join(" ")
     }
     pub fn parse(s:&str)->Option<Self>{
-        const NAMES:[&str;43]=["lang","edge","monitor","align","trigger","height","zone","thickness","delay","hover","pause","fullscreen","promote","forget","motion","compact","beacon","hint","sound","style","scale","limit","expiry","mods","key","font","version","theme","launch","align_h","lang_system","display_work_x","display_work_y","display_work_r","display_work_b","display_bounds_x","display_bounds_y","display_bounds_r","display_bounds_b","display_primary","display_dpi","onboarding","seen_version"];
+        const NAMES:[&str;45]=["lang","edge","monitor","align","trigger","height","zone","thickness","delay","hover","pause","fullscreen","promote","forget","motion","compact","beacon","hint","sound","style","scale","limit","expiry","mods","key","font","version","theme","launch","align_h","lang_system","display_work_x","display_work_y","display_work_r","display_work_b","display_bounds_x","display_bounds_y","display_bounds_r","display_bounds_b","display_primary","display_dpi","onboarding","seen_version","glass_style","glass_amount"];
         let d=Self::default();
-        let def:[i64;43]=[d.lang as i64,d.edge as i64,d.monitor as i64,d.align as i64,d.trigger as i64,d.height as i64,d.zone as i64,d.thickness as i64,d.delay as i64,d.hover as i64,d.pause as i64,d.fullscreen as i64,d.promote as i64,d.forget as i64,d.motion as i64,d.compact as i64,d.beacon as i64,d.hint as i64,d.sound as i64,d.style as i64,d.scale as i64,d.limit as i64,d.expiry as i64,d.mods as i64,d.key as i64,d.font_id as i64,2,d.theme as i64,d.launch as i64,d.align as i64,0,0,0,0,0,0,0,0,0,0,0,0,0];
+        let def:[i64;45]=[d.lang as i64,d.edge as i64,d.monitor as i64,d.align as i64,d.trigger as i64,d.height as i64,d.zone as i64,d.thickness as i64,d.delay as i64,d.hover as i64,d.pause as i64,d.fullscreen as i64,d.promote as i64,d.forget as i64,d.motion as i64,d.compact as i64,d.beacon as i64,d.hint as i64,d.sound as i64,d.style as i64,d.scale as i64,d.limit as i64,d.expiry as i64,d.mods as i64,d.key as i64,d.font_id as i64,2,d.theme as i64,d.launch as i64,d.align as i64,0,0,0,0,0,0,0,0,0,0,0,0,0,d.glass_style as i64,d.glass_amount as i64];
         let mut a=def;let mut seen=0;
         for (i,tok) in s.trim_start_matches('\u{feff}').split_whitespace().enumerate(){
             if let Some((k,v))=tok.split_once('='){
@@ -164,11 +194,12 @@ impl Prefs {
             zone:a[6].clamp(5,100) as usize,thickness:a[7].clamp(1,20) as usize,delay:a[8].clamp(0,1000) as usize,
             hover:a[9]!=0,pause:a[10]!=0,fullscreen:a[11]!=0,promote:a[12]!=0,forget:a[13]!=0,
             motion:a[14]!=0,compact:a[15]!=0,beacon:a[16]!=0,hint:a[17]!=0,sound:a[18]!=0,
-            style:a[19].clamp(0,3) as usize,scale:a[20].clamp(80,125) as usize,limit:a[21].clamp(10,1000) as usize,
+            glass_style:a[43].clamp(0,2) as usize,glass_amount:a[44].clamp(0,100) as usize,
+            style:a[19].clamp(0,4) as usize,scale:a[20].clamp(80,125) as usize,limit:a[21].clamp(10,1000) as usize,
             expiry:a[22].clamp(0,8760) as usize,
             mods:if valid_hotkey(a[23] as u32,a[24] as u32){a[23] as u32}else{d.mods},
             key:if valid_hotkey(a[23] as u32,a[24] as u32){a[24] as u32}else{d.key},
-            font_id:a[25].clamp(0,11) as usize,theme:a[27].clamp(0,4) as usize,launch:a[28]!=0,
+            font_id:a[25].clamp(0,11) as usize,theme:migrate_theme(a[27],a[26]),launch:a[28]!=0,
             align_h:a[29].clamp(0,100) as usize,lang_system:a[30]!=0,
             display_work:[a[31].clamp(-100000,100000) as i32,a[32].clamp(-100000,100000) as i32,
                           a[33].clamp(-100000,100000) as i32,a[34].clamp(-100000,100000) as i32],
@@ -180,7 +211,7 @@ impl Prefs {
     }
     pub fn save(&self,path:&Path)->bool{
         let tmp=path.with_extension("new");
-        std::fs::write(&tmp,self.serialize()).is_ok() && unsafe{
+        std::fs::write(&tmp,format!("{} alphaLogo=1 glass38=1 notice41=1",self.serialize())).is_ok() && unsafe{
             MoveFileExW(w(&tmp.to_string_lossy()).as_ptr(),w(&path.to_string_lossy()).as_ptr(),9)!=0
         }
     }
@@ -250,4 +281,36 @@ fn settings_roundtrip_and_locales(){
     assert!(parsed.display_fingerprint_empty());
     assert_eq!((parsed.onboarding,parsed.seen_version),(0,0));
     assert!(version_code()>=304);
+    // Appearance migration: coloured themes from settings v2 land on
+    // dark; Glass (v3 value 2) round-trips as Glass, never as Mocha.
+    for old in [2,3,4]{
+        let raw=Prefs::default().serialize()
+            .replace("version=3","version=2")
+            .replace("theme=0",&format!("theme={old}"));
+        assert_eq!(Prefs::parse(&raw).unwrap().theme,THEME_DARK,"old theme {old}");
+    }
+    let mut g=Prefs::default();g.theme=THEME_GLASS;
+    assert_eq!(Prefs::parse(&g.serialize()).unwrap().theme,THEME_GLASS);
+    assert_eq!(g.value("theme"),"Glass");
+    let mut l=Prefs::default();l.theme=THEME_LIGHT;
+    assert_eq!(Prefs::parse(&l.serialize()).unwrap().theme,THEME_LIGHT);
+}
+
+#[test]
+fn glass_options_roundtrip_and_handle_old_files(){
+    let mut p=Prefs::default();
+    let raw=p.serialize();
+    p.glass_style=1;p.glass_amount=82;
+    let q=Prefs::parse(&p.serialize()).unwrap();
+    assert_eq!((q.glass_style,q.glass_amount),(1,82));
+    let q=Prefs::parse(&format!("{raw} glass_style=900 glass_amount=-5")).unwrap();
+    assert_eq!((q.glass_style,q.glass_amount),(2,0));
+    let q=Prefs::parse(raw.split(" glass_style=").next().unwrap()).unwrap();
+    assert_eq!((q.glass_style,q.glass_amount),(2,35));
+    for lang in 0..LANG.len(){
+        p.lang=lang;
+        for k in ["glass.style","glass.amount","glass.hint","glass.range","glass.regular","glass.clear","glass.thick"]{
+            assert!(!p.t(k).is_empty(),"{lang} {k}");
+        }
+    }
 }

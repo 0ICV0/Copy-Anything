@@ -22,6 +22,10 @@ pub struct Shelf {
     /// valid only for the generation it was built at.
     pub(crate) gen: Cell<u64>,
     pub(crate) cache: RefCell<SearchCache>,
+    /// Last deletion batch (original index, card), moved out not
+    /// cloned, so Ctrl+Z restores it in place at zero idle cost.
+    /// Bounded by the history limit it came from.
+    pub undo: Vec<(usize, Card)>,
 }
 
 fn pack(s: &str) -> String {
@@ -34,29 +38,25 @@ fn searchable(s: &str) -> String {
     }).collect()
 }
 fn fingerprint(c: &Card) -> u64 {
-    // FNV-1a over exactly the strings the haystack is folded from, so a
-    // mutation that forgot `touch()` still invalidates its own entry.
+    // Over exactly what the haystack is folded from, so a mutation
+    // that forgot `touch()` still invalidates its own entry. The
+    // parts enter through the cached content signature: searching
+    // must not re-hash every card's text/html on every paint.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes { h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3); }
         h = (h ^ 0xff).wrapping_mul(0x100_0000_01b3);
     };
+    mix(&c.sig.to_le_bytes());
     mix(c.note.as_bytes());
     mix(c.name.as_bytes());
+    mix(c.img_name.as_bytes());
     for t in &c.tags { mix(t.as_bytes()); }
-    for p in &c.parts {
-        match p {
-            Part::Text(s) => { mix(b"T"); mix(s.as_bytes()); }
-            Part::File(s) => { mix(b"F"); mix(s.as_bytes()); }
-            Part::Html(s) => { mix(b"H"); mix(s.as_bytes()); }
-            Part::Png(_) => mix(b"P"),
-            Part::PngRef(n) => { mix(b"R"); mix(n.as_bytes()); }
-        }
-    }
     h
 }
 fn haystack(c: &Card) -> String {
     let mut hay = searchable(&c.note); hay.push(' '); hay.push_str(&searchable(&c.name));
+    hay.push(' '); hay.push_str(&searchable(&c.img_name));
     for t in &c.tags { hay.push(' '); hay.push_str(&searchable(t)); }
     for p in &c.parts {
         hay.push(' ');
@@ -73,7 +73,7 @@ impl Shelf {
         let mut ids = vec![];
         if q.is_empty() {
             for (i,c) in self.cards.iter().enumerate() {
-                if self.filter != 0 && c.kind()!=self.filter || c.pin && self.collapsed { continue }
+                if if self.filter==6{!c.pin}else{(self.filter!=0 && c.kind()!=self.filter)||c.pin && self.collapsed} { continue }
                 ids.push(i)
             }
         } else {
@@ -88,7 +88,7 @@ impl Shelf {
                 cache.gen = self.gen.get();
             }
             for (i,c) in self.cards.iter().enumerate() {
-                if self.filter != 0 && c.kind()!=self.filter { continue }
+                if (self.filter==6 && !c.pin)||(self.filter!=6 && self.filter!=0 && c.kind()!=self.filter){continue}
                 let fp = fingerprint(c);
                 if cache.entries[i].0 != fp {
                     let hay = haystack(c);
@@ -111,10 +111,31 @@ impl Shelf {
             self.selected.remove(pos);
         } else {
             let Some(c)=self.cards.get(i) else {return false};
-            if !matches!(c.kind(),3|4) || c.parts.len()+self.selected.iter().map(|&n|self.cards[n].parts.len()).sum::<usize>()>10 {return false}
+            // One selection, one group: text/link/colour cards join
+            // as text, image/file cards stack as parts (max 10).
+            if let Some(&first)=self.selected.first() {
+                if self.cards.get(first).is_some_and(|f|f.is_textual()!=c.is_textual()) {return false}
+            }
+            if c.is_textual() {
+                if self.selected.len()>=50 {return false}
+            } else if c.parts.len()+self.selected.iter()
+                .filter_map(|&n|self.cards.get(n)).map(|a|a.parts.len()).sum::<usize>()>10 {return false}
             self.selected.push(i);
         }
         true
+    }
+    /// Select every visible card of the current selection's group
+    /// (or of the first visible card's group when nothing is
+    /// selected), in visible order, up to the group cap.
+    pub fn select_all_visible(&mut self) {
+        let ids=self.visible();
+        let textual=self.selected.first().and_then(|&i|self.cards.get(i)).map(|c|c.is_textual())
+            .or_else(||ids.first().and_then(|&i|self.cards.get(i)).map(|c|c.is_textual()));
+        let Some(textual)=textual else {return};
+        for i in ids {
+            if self.selected.contains(&i) {continue}
+            if self.cards.get(i).is_some_and(|c|c.is_textual()==textual) && !self.toggle(i) {break}
+        }
     }
     pub fn payload(&self,i:usize)->Option<Card>{
         if self.selected.contains(&i) && self.selected.len()>1 {merge(&self.cards,&self.selected)}
@@ -139,14 +160,14 @@ impl Shelf {
         if let Some(j)=part {
             if j>=c.parts.len(){return}
             let p=c.parts.remove(j);
-            c.refresh_title();
+            c.refresh_derived();
             self.cards.insert(i,Card::new(vec![p]));
         } else {
             let mut c=self.cards.remove(i);
             let parts=std::mem::take(&mut c.parts);
             self.cards.splice(i..i,parts.into_iter().map(|p|{
                 let mut card=Card{parts:vec![p],..c.clone()};
-                card.refresh_title();
+                card.refresh_derived();
                 card
             }));
         }
@@ -163,6 +184,42 @@ impl Shelf {
         self.selected=keys.into_iter().filter_map(|key|
             self.cards.iter().position(|a| (a.parts.as_ptr(),a.parts.len())==key)).collect();
         self.touch();
+    }
+    /// Remove the given cards as one undoable batch. Returns how
+    /// many were removed; an empty batch leaves the old undo intact.
+    pub fn delete(&mut self, ids: &[usize]) -> usize {
+        let mut ids: Vec<usize> = ids.iter().copied().filter(|&i| i < self.cards.len()).collect();
+        ids.sort_unstable(); ids.dedup();
+        if ids.is_empty() { return 0; }
+        let mut removed = Vec::with_capacity(ids.len());
+        for &i in ids.iter().rev() { removed.push((i, self.cards.remove(i))); }
+        removed.reverse();
+        let n = removed.len();
+        self.undo = removed;
+        self.selected.clear();
+        self.touch();
+        n
+    }
+    /// Remove every card matching `remove` as one undoable batch
+    /// (clear-last-hour / clear-all), keeping original positions.
+    pub fn delete_matching(&mut self, mut remove: impl FnMut(&Card) -> bool) -> usize {
+        let ids: Vec<usize> = self.cards.iter().enumerate()
+            .filter(|(_, c)| remove(c)).map(|(i, _)| i).collect();
+        self.delete(&ids)
+    }
+    /// Restore the last deletion batch at its original positions
+    /// (clamped if the shelf shrank since). Returns cards restored.
+    pub fn undo_delete(&mut self) -> usize {
+        if self.undo.is_empty() { return 0; }
+        let batch = std::mem::take(&mut self.undo);
+        let n = batch.len();
+        for (i, card) in batch {
+            let at = i.min(self.cards.len());
+            self.cards.insert(at, card);
+        }
+        self.selected.clear();
+        self.touch();
+        n
     }
     pub fn prune(&mut self, hours: u64, recent:bool, time:u64) {
         // hours == 0 means "no expiry window": never wipe the shelf.
@@ -274,6 +331,17 @@ mod tests {
         assert_eq!(s.visible(),[0]);
     }
     #[test]
+    fn search_finds_image_by_file_name_set_after_capture() {
+        let mut s = Shelf::default();
+        s.insert(image(1), 250);
+        s.query = "cat".into();
+        assert!(s.visible().is_empty());
+        // img_name is assigned after Card::new at capture; the
+        // fingerprint must catch it without a touch().
+        s.cards[0].img_name = "cat photo.png".into();
+        assert_eq!(s.visible(), [0]);
+    }
+    #[test]
     fn prune_zero_hours_is_a_no_op_and_huge_hours_do_not_overflow(){
         let mut s=Shelf::default();
         s.insert(image(1),250);
@@ -285,9 +353,89 @@ mod tests {
         s.prune(u64::MAX,false,now());
         assert_eq!(s.cards.len(),1);
     }
+    fn text(s:&str)->Card{Card::new(vec![Part::Text(s.into())])}
+    #[test]
+    fn textual_selection_joins_in_order_and_never_mixes(){
+        let mut s=Shelf::default();
+        s.insert(text("third"),250);
+        s.insert(text("https://example.org"),250);
+        s.insert(text("#f00"),250);
+        s.insert(image(7),250);
+        // Cards are newest-first: image, colour, link, text.
+        for i in [3,1,2]{assert!(s.toggle(i))}
+        assert!(!s.toggle(0), "image cannot join a text selection");
+        let joined=s.payload(3).unwrap();
+        assert_eq!(joined.parts,vec![Part::Text(
+            "third\r\n\r\n#f00\r\n\r\nhttps://example.org".into())]);
+        assert!(s.stack());
+        assert_eq!(s.cards.len(),2);
+        assert_eq!(s.cards[0].parts,joined.parts);
+        // Rich companions drop out of a join; mixed merge is refused.
+        let rich=Card::new(vec![Part::Text("plain".into()),Part::Html("<b>plain</b>".into())]);
+        let cards=vec![rich,text("next"),image(1)];
+        assert_eq!(merge(&cards,&[0,1]).unwrap().parts,
+            vec![Part::Text("plain\r\n\r\nnext".into())]);
+        assert!(merge(&cards,&[0,2]).is_none());
+        assert!(merge(&cards,&[2,0]).is_none());
+    }
+    #[test]
+    fn textual_select_all_and_cap(){
+        let mut s=Shelf::default();
+        for i in 0..55{s.insert(text(&format!("note {i}")),250)}
+        s.insert(image(3),250);
+        s.select_all_visible();
+        // First visible card is the image: only it is selected.
+        assert_eq!(s.selected,vec![0]);
+        s.selected.clear();
+        s.filter=1;
+        s.select_all_visible();
+        assert_eq!(s.selected.len(),50);
+        assert_eq!(s.selected.first(),Some(&1));
+        assert!(!s.toggle(51), "51st text card hits the cap");
+    }
     #[test]
     fn link_and_colour(){
         assert_eq!(clean_link("https://example.org/?utm_a=2&id=3#hi"),"https://example.org/?id=3#hi");
         assert_eq!(colors("#f00").unwrap()[2],"hsl(0, 100%, 50%)");
     }
+
+    #[test]
+    fn undo_restores_single_batch_and_clear_in_place() {
+        let mut s = Shelf::default();
+        for t in ["a","b","c","d"] { s.cards.push(Card::new(vec![Part::Text(t.into())])); }
+        assert_eq!(s.delete(&[1]), 1);
+        assert_eq!(s.cards.len(), 3);
+        assert_eq!(s.undo_delete(), 1);
+        assert_eq!(s.cards[1].parts, vec![Part::Text("b".into())]);
+        assert_eq!(s.undo_delete(), 0, "second undo is a no-op");
+        // Batch delete restores original order and positions.
+        assert_eq!(s.delete(&[3, 0, 0, 99]), 2);
+        assert_eq!(s.undo_delete(), 2);
+        let texts: Vec<_> = s.cards.iter().map(|c| format!("{:?}", c.parts)).collect();
+        assert_eq!(texts.len(), 4);
+        assert!(texts[0].contains("\"a\"") && texts[3].contains("\"d\""));
+        // Clear-matching (clear-all keeps pinned) is undoable too.
+        s.cards[0].pin = true;
+        assert_eq!(s.delete_matching(|c| !c.keep()), 3);
+        assert_eq!(s.cards.len(), 1);
+        assert_eq!(s.undo_delete(), 3);
+        assert_eq!(s.cards.len(), 4);
+        // Empty delete keeps the previous undo batch.
+        assert_eq!(s.delete(&[2]), 1);
+        assert_eq!(s.delete(&[]), 0);
+        assert_eq!(s.undo_delete(), 1);
+    }
+}
+
+#[test]
+fn pinned_filter_search_and_marks_survive_reload(){
+    let mut s=Shelf::default();
+    let mut c=Card::new(vec![Part::Text("أَهلًا بالعالم".into())]);
+    c.pin=true;c.mark=Some((1,6));
+    s.cards=decode(&encode(&[Card::new(vec![Part::Text("أَهلًا".into())]),c])).unwrap();
+    s.filter=6;s.collapsed=true;
+    assert_eq!(s.visible(),vec![1]);
+    s.query="بالعالم".into();assert_eq!(s.visible(),vec![1]);
+    assert_eq!(s.cards[1].mark,Some((1,6)));
+    s.cards[1].pin=false;assert!(s.visible().is_empty());
 }

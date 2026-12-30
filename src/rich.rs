@@ -287,7 +287,7 @@ pub fn screenshot_intent(has_image: bool, text: &str, html: &str) -> bool {
     }
     let text = text.trim();
     if text.is_empty() {
-        return true;
+        return html.trim().is_empty() || html_to_text(html).trim().is_empty();
     }
     if bare_img_tag(text) || bare_img_tag(html) {
         return true;
@@ -296,6 +296,10 @@ pub fn screenshot_intent(has_image: bool, text: &str, html: &str) -> bool {
     if text.chars().count() < 500 && crate::model::is_web_link(text) {
         return true;
     }
+    false
+}
+
+pub fn screenshot_caption(text: &str, html: &str) -> bool {
     if text.contains('\t') {
         return false;
     }
@@ -681,15 +685,15 @@ fn recipe(s: Sound) -> (f64, Vec<Voice>, Vec<Noise>) {
                   else { air(0.0, 2600.0, 700.0, 0.01, 0.10) }])
         }
         Sound::Retract => (
-            1.8,
-            vec![vp(0.15, D4, 0.08, 0.09, 2.0, 0.15)],
-            vec![air(0.0, 2200.0, 380.0, 0.037, 0.20), touch(0.15, 0.05, 0.016)],
+            0.5,
+            vec![vp(0.0, A5, 0.035, 0.10, 2.0, 0.12), vp(0.05, D5, 0.035, 0.14, 2.0, 0.12)],
+            vec![air(0.0, 1800.0, 500.0, 0.03, 0.16)],
         ),
         Sound::Beacon => (0.77, vec![vp(0.0, D6, 0.037, 0.20, 2.0, 0.3)], vec![]),
         Sound::ShelfOpen => (
-            0.55,
-            vec![vp(0.0, A4, 0.20, 0.08, 2.0, 0.15)],
-            vec![touch(0.0, 0.16, 0.016), air(0.0, 380.0, 2200.0, 0.12, 0.20)],
+            0.5,
+            vec![vp(0.0, D5, 0.035, 0.10, 2.0, 0.12), vp(0.05, A5, 0.035, 0.14, 2.0, 0.12)],
+            vec![air(0.0, 500.0, 1800.0, 0.03, 0.16)],
         ),
     }
 }
@@ -849,7 +853,8 @@ mod tests {
     #[test]
     fn screenshot_vs_text_intent() {
         assert!(screenshot_intent(true, "", ""));
-        assert!(screenshot_intent(true, "Untitled - Paint", ""));
+        assert!(!screenshot_intent(true, "الموضع", ""));
+        assert!(!screenshot_intent(true, "Untitled - Paint", ""));
         assert!(screenshot_intent(true, "<img src=\"x.png\">", ""));
         assert!(screenshot_intent(true, "https://example.com/a.png", ""));
         assert!(!screenshot_intent(false, "title", ""));

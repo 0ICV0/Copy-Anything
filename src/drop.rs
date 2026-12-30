@@ -19,6 +19,7 @@ use std::{
 pub const DROP_ENTER: u32 = 0x8004;
 pub const DROP_LEAVE: u32 = 0x8005;
 pub const DROP_DATA: u32 = 0x8006;
+pub const DROP_OVER: u32 = 0x8007;
 
 const TYMED_HGLOBAL: u32 = 1;
 const TYMED_ISTREAM: u32 = 4;
@@ -139,14 +140,19 @@ unsafe extern "system" fn drag_enter(
     let accepted = !SELF_DRAG.load(Ordering::Relaxed) && data != 0 && acceptable(data);
     t.accepted.store(accepted, Ordering::Relaxed);
     if accepted && !t.entered.swap(true, Ordering::Relaxed) {
-        PostMessageW(t.hwnd, DROP_ENTER, 0, 0);
+        PostMessageW(t.hwnd, DROP_ENTER, _pt as H, 0);
     }
     set_effect(effect, accepted);
     0
 }
 unsafe extern "system" fn drag_over(this: H, _keys: u32, _pt: i64, effect: *mut u32) -> i32 {
-    // Cached decision from DragEnter: no format queries per mouse move.
+    // Cached decision from DragEnter: no format queries per mouse
+    // move. The point still rides along so the shelf can light the
+    // drop zone / target card under the cursor.
     let t = &*(this as *const Target);
+    if t.accepted.load(Ordering::Relaxed) {
+        PostMessageW(t.hwnd, DROP_OVER, _pt as H, 0);
+    }
     set_effect(effect, t.accepted.load(Ordering::Relaxed));
     0
 }
@@ -175,7 +181,7 @@ unsafe extern "system" fn drop_cb(this: H, data: H, _keys: u32, _pt: i64, effect
         return 0;
     }
     let ptr = Box::into_raw(Box::new(cards)) as H;
-    if PostMessageW(t.hwnd, DROP_DATA, ptr, 0) == 0 {
+    if PostMessageW(t.hwnd, DROP_DATA, ptr, _pt as H) == 0 {
         drop(Box::from_raw(ptr as *mut Vec<Card>));
         set_effect(effect, false);
     } else {
@@ -389,6 +395,7 @@ unsafe fn image_card(data: H, text: &str, html: &str) -> Option<Card> {
         let mut card = Card::new(vec![Part::Png(b)]);
         card.img_source = image_source(text, html, false, false);
         card.img_name = image_file_name(text, html).unwrap_or_default();
+        card.refresh_meta();
         card
     })
 }
@@ -433,6 +440,7 @@ unsafe fn virtual_cards(data: H, names: &[String], dir: &Path) -> Vec<Card> {
                 card.img_source = 2;
                 if card.img_name.is_empty() {
                     card.img_name = img_name.clone();
+        card.refresh_meta();
                 }
             }
         }

@@ -166,3 +166,5 @@ appearance.cardViewDesc
 groups.general
 groups.clipboardBehaviour
 groups.feedback
+onboarding.pause
+onboarding.play

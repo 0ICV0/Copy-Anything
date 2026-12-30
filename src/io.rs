@@ -168,6 +168,7 @@ pub fn load(path: &Path) -> Option<Vec<Card>> {
         // re-saving preserves the reference, and restoring the blob
         // file heals the card on the next load.
         for c in &mut cards {
+            let mut resolved_any = false;
             for part in &mut c.parts {
                 let Part::PngRef(name) = part else { continue };
                 if !valid_blob_name(name) {
@@ -179,7 +180,13 @@ pub fn load(path: &Path) -> Option<Vec<Card>> {
                     .filter(|b| blob_name(b) == *name);
                 if let Some(b) = resolved {
                     *part = Part::Png(b);
+                    resolved_any = true;
                 }
+            }
+            // Parts changed under the cache (ref -> bytes): re-derive
+            // so label/signature describe the resolved image.
+            if resolved_any {
+                c.refresh_derived();
             }
         }
         Some(cards)
@@ -229,7 +236,7 @@ unsafe fn format_names() -> Vec<String> {
     }
     out
 }
-unsafe fn read(eligible:&mut bool) -> Option<Card> {
+unsafe fn read(eligible: &mut bool) -> Option<Card> {
     let allow = fmt("CanIncludeInClipboardHistory");
     let flag = if IsClipboardFormatAvailable(allow) != 0 {
         let b = bytes(GetClipboardData(allow))?;
@@ -262,10 +269,9 @@ unsafe fn read(eligible:&mut bool) -> Option<Card> {
     if private(false, ignored, flag) || cloud_flag == Some(0) {
         return None;
     }
-    // A clipboard update is not necessarily a supported history item.
-    // Do not indicate private formats, empty updates or control-only formats.
-    *eligible = [13,15,8,17,2,fmt("PNG"),fmt("HTML Format"),fmt("FileNameW")]
-        .iter().any(|&f| f!=0 && IsClipboardFormatAvailable(f)!=0);
+    let utf8_formats = ["UTF8_STRING", "text/plain;charset=utf-8", "text/plain; charset=utf-8"].map(|name| fmt(name));
+    *eligible=[13,15,8,17,2,fmt("PNG"),fmt("HTML Format"),fmt("FileNameW")]
+        .iter().chain(&utf8_formats).any(|&f|f!=0 && IsClipboardFormatAvailable(f)!=0);
     if IsClipboardFormatAvailable(15) != 0 {
         let v = files(GetClipboardData(15));
         if !v.is_empty() {
@@ -309,18 +315,27 @@ unsafe fn read(eligible:&mut bool) -> Option<Card> {
             None
         }
     };
-    let text = if IsClipboardFormatAvailable(13) != 0 {
-        let b = bytes(GetClipboardData(13))?;
-        if b.len() > 4_000_000 {
-            return None;
-        }
+    let unicode = if IsClipboardFormatAvailable(13) != 0 {
+        let handle=GetClipboardData(13);
+        if GlobalSize(handle)>4_000_000 {return None}
+        bytes(handle)
+    } else {None};
+    let text = unicode.map(|b| {
         ws(&b
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect::<Vec<_>>())
-    } else {
-        String::new()
-    };
+    }).filter(|s|!s.is_empty()).unwrap_or_else(|| {
+        utf8_formats.into_iter().find_map(|f| {
+                if f == 0 || IsClipboardFormatAvailable(f) == 0 { return None; }
+                let handle = GetClipboardData(f);
+                if handle == 0 || GlobalSize(handle) > 4_000_000 { return None; }
+                let raw = bytes(handle)?;
+                let value = std::str::from_utf8(raw.split(|&b| b == 0).next()?).ok()?;
+                let value = value.trim_start_matches('\u{feff}');
+                (!value.is_empty()).then(|| value.to_owned())
+            }).unwrap_or_default()
+    });
     let png_fmt = fmt("PNG");
     // Registered image formats beyond PNG/DIB that real apps publish:
     // JFIF/JPEG (Office, browsers), GIF, BMP, and the MIME-named
@@ -395,10 +410,12 @@ unsafe fn read(eligible:&mut bool) -> Option<Card> {
             let mut card = Card::new(vec![Part::Png(b)]);
             card.img_source = img_source;
             card.img_name = img_name.clone();
+        card.refresh_meta();
             card
         })
     };
-    if crate::rich::screenshot_intent(has_image, &text, html.as_deref().unwrap_or("")) {
+    if crate::rich::screenshot_intent(has_image, &text, html_ref)
+        || (has_image && screenshot_format && crate::rich::screenshot_caption(&text, html_ref)) {
         if let Some(card) = image() {
             return Some(card);
         }
@@ -422,14 +439,17 @@ unsafe fn read(eligible:&mut bool) -> Option<Card> {
     // HTML with no plain-text side: derive the text, keep formatting.
     if let Some(h) = html {
         let t = crate::rich::html_to_text(&h);
-        if !t.trim().is_empty() && crate::rich::keep_html(&h, &t) {
-            return Some(Card::new(vec![Part::Text(t), Part::Html(h)]));
+        if !t.trim().is_empty() {
+            let keep = crate::rich::keep_html(&h, &t);
+            let mut parts = vec![Part::Text(t)];
+            if keep { parts.push(Part::Html(h)); }
+            return Some(Card::new(parts));
         }
     }
     // No usable text: the image, if any, is the card.
     image()
 }
-pub unsafe fn capture(h: H) -> Result<(Option<Card>,bool), ()> {
+pub unsafe fn capture(h: H) -> Result<(Option<Card>, bool), ()> {
     if OpenClipboard(h) == 0 {
         return Err(());
     }
@@ -438,6 +458,105 @@ pub unsafe fn capture(h: H) -> Result<(Option<Card>,bool), ()> {
     CloseClipboard();
     Ok((c,eligible))
 }
+#[cfg(test)]
+#[test]
+#[ignore = "uses an isolated Windows clipboard"]
+fn arabic_clipboard_capture_and_paste() {
+    const CHILD: &str = "COPY_EVERYTHING_CLIPBOARD_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "io::arabic_clipboard_capture_and_paste", "--nocapture"])
+            .env(CHILD, "1").status().unwrap();
+        assert!(result.success());
+        return;
+    }
+    #[link(name="user32")]
+    extern "system" {
+        fn CreateWindowStationW(name: W, flags: u32, access: u32, security: H) -> H;
+        fn SetProcessWindowStation(station: H) -> i32;
+        fn CreateDesktopW(name: W, device: W, mode: H, flags: u32, access: u32, security: H) -> H;
+        fn SetThreadDesktop(desktop: H) -> i32;
+        fn DestroyWindow(hwnd:H)->i32;
+    }
+    unsafe {
+        // A station owns its own clipboard. Refuse to do any clipboard I/O
+        // until the disposable child has switched both station and desktop.
+        let name=w(&format!("CopyEverythingTest{}",std::process::id()));
+        let station=CreateWindowStationW(name.as_ptr(),1,0xf037f,0);
+        assert_ne!(station,0,"station creation: {}", GetLastError());
+        assert_ne!(SetProcessWindowStation(station),0);
+        let desktop=CreateDesktopW(w("Default").as_ptr(),std::ptr::null(),0,0,0xf01ff,0);
+        assert_ne!(desktop,0);
+        assert_ne!(SetThreadDesktop(desktop),0);
+        let edit=CreateWindowExW(0,w("EDIT").as_ptr(),w("").as_ptr(),4,0,0,160,100,0,0,0,0);
+        assert_ne!(edit,0);
+        let sample="هذا النَّص ١٢٣";
+        assert_ne!(OpenClipboard(edit),0);
+        assert_ne!(EmptyClipboard(),0);
+        let text:Vec<u8>=w(sample).into_iter().flat_map(u16::to_le_bytes).collect();
+        assert_ne!(SetClipboardData(13,global(&text)),0);
+        assert_ne!(CloseClipboard(),0);
+        let card=capture(edit).unwrap().0.unwrap();
+        assert!(matches!(&card.parts[..],[Part::Text(t)] if t==sample));
+        let dir=std::env::temp_dir();
+        let seq=GetClipboardSequenceNumber();
+        assert_ne!(OpenClipboard(0),0);
+        let busy=std::thread::scope(|scope|scope.spawn(||{
+            assert_ne!(SetThreadDesktop(desktop),0);
+            publish_at(edit,&card,&dir,Some(seq))
+        }).join().unwrap());
+        assert_ne!(CloseClipboard(),0);
+        assert_eq!(busy,Err(()));
+        assert_eq!(publish_at(edit,&card,&dir,Some(seq.wrapping_sub(1))),Ok(false));
+        assert_eq!(publish_at(edit,&card,&dir,Some(seq)),Ok(true));
+        SendMessageW(edit,0x302,0,0); // WM_PASTE
+        let mut pasted=[0u16;80];
+        GetWindowTextW(edit,pasted.as_mut_ptr(),pasted.len() as i32);
+        assert_eq!(ws(&pasted),sample);
+        // UTF-8-only selections from cross-platform editors.
+        assert_ne!(OpenClipboard(edit),0);
+        assert_ne!(EmptyClipboard(),0);
+        assert_ne!(SetClipboardData(fmt("UTF8_STRING"),global(sample.as_bytes())),0);
+        assert_ne!(CloseClipboard(),0);
+        let (utf8,eligible)=capture(edit).unwrap();
+        assert!(eligible);
+        assert!(matches!(utf8.as_ref().map(|c|&c.parts[..]),Some([Part::Text(t)]) if t==sample));
+        for marker in ["CanIncludeInClipboardHistory","CanUploadToCloudClipboard","ClipboardViewerIgnore"] {
+            assert_ne!(OpenClipboard(edit),0);
+            assert_ne!(EmptyClipboard(),0);
+            assert_ne!(SetClipboardData(13,global(&text)),0);
+            assert_ne!(SetClipboardData(fmt(marker),global(&[0;4])),0);
+            assert_ne!(CloseClipboard(),0);
+            assert!(matches!(capture(edit),Ok((None,false))));
+        }
+        for value in ["Hello", "https://example.org/", sample] {
+            assert_ne!(OpenClipboard(edit),0);
+            assert_ne!(EmptyClipboard(),0);
+            assert_ne!(SetClipboardData(13,global(&[0,0])),0);
+            assert_ne!(SetClipboardData(fmt("text/plain;charset=utf-8"),global(value.as_bytes())),0);
+            assert_ne!(CloseClipboard(),0);
+            let got=capture(edit).unwrap().0.unwrap();
+            assert!(matches!(&got.parts[..],[Part::Text(t)] if t==value));
+        }
+        for with_text in [false,true] {
+            assert_ne!(OpenClipboard(edit),0);
+            assert_ne!(EmptyClipboard(),0);
+            let html=crate::rich::cf_html_wrap("<b>Hello</b>");
+            assert_ne!(SetClipboardData(fmt("HTML Format"),global(&html)),0);
+            if with_text {
+                assert_ne!(SetClipboardData(13,global(&text)),0);
+                assert_ne!(SetClipboardData(fmt("UTF8_STRING"),global(b"other")),0);
+                assert_ne!(SetClipboardData(fmt("PNG"),global(b"invalid")),0);
+            }
+            assert_ne!(CloseClipboard(),0);
+            let got=capture(edit).unwrap().0.unwrap();
+            let expected=if with_text{sample}else{"Hello"};
+            assert!(matches!(got.parts.first(),Some(Part::Text(t)) if t==expected));
+        }
+        DestroyWindow(edit);
+    }
+}
+
 pub fn dropbytes(paths: &[String]) -> Vec<u8> {
     let mut b = vec![0; 20];
     b[0] = 20;
@@ -487,12 +606,12 @@ pub fn staged(c: &Card, dir: &Path) -> Option<Vec<String>> {
             let clean = crate::drop::sanitize_filename(&c.img_name);
             let stem = clean.rsplit_once('.').map_or(clean.as_str(), |(s, _)| s);
             if stem.is_empty() {
-                format!("CopyAnything-{}-{}.{}", c.at, i + 1, ext)
+                format!("CopyEverything-{}-{}.{}", c.at, i + 1, ext)
             } else {
                 format!("{stem}.png")
             }
         } else {
-            format!("CopyAnything-{}-{}.{}", c.at, i + 1, ext)
+            format!("CopyEverything-{}-{}.{}", c.at, i + 1, ext)
         };
         let path = folder.join(file_name);
         fs::write(&path, data).ok()?;
@@ -526,9 +645,15 @@ pub fn clean(dir: &Path) {
         }
     }
 }
-pub unsafe fn publish(h: H, c: &Card, dir: &Path) -> bool {
+#[cfg(test)]
+unsafe fn publish(h: H, c: &Card, dir: &Path) -> bool {
+    publish_at(h,c,dir,None)==Ok(true)
+}
+// Only contention is retryable. Check the sequence under the clipboard lock
+// so a deferred write cannot replace a newer copy from another application.
+pub unsafe fn publish_at(h: H, c: &Card, dir: &Path, expected:Option<u32>) -> Result<bool,()> {
     if c.parts.is_empty() {
-        return false;
+        return Ok(false);
     }
     let mut extra = None;
     let mut html = None;
@@ -558,15 +683,21 @@ pub unsafe fn publish(h: H, c: &Card, dir: &Path) -> bool {
         }
         _ => {
             let Some(p) = staged(c, dir) else {
-                return false;
+                return Ok(false);
             };
             (15, dropbytes(&p))
         }
     };
     let g = global(&b);
-    if g == 0 || OpenClipboard(h) == 0 {
+    if g == 0 {return Ok(false)}
+    if OpenClipboard(h) == 0 {
         GlobalFree(g);
-        return false;
+        return Err(());
+    }
+    if expected.is_some_and(|n|n!=GetClipboardSequenceNumber()){
+        CloseClipboard();
+        GlobalFree(g);
+        return Ok(false);
     }
     let success = EmptyClipboard() != 0 && SetClipboardData(f, g) != 0;
     if !success {
@@ -603,7 +734,7 @@ pub unsafe fn publish(h: H, c: &Card, dir: &Path) -> bool {
         }
     }
     CloseClipboard();
-    success
+    Ok(success)
 }
 pub unsafe fn with_image(p: &[u8], mut f: impl FnMut(H)) {
     let s = stream(p);

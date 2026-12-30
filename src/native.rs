@@ -160,7 +160,7 @@ mod tests{
     fn quns_states() {
         assert!(quns_fullscreen(3, false)); // D3D fullscreen game
         assert!(quns_fullscreen(4, false)); // presentation mode
-        assert!(quns_fullscreen(2, false)); // busy / fullscreen video
+        assert!(!quns_fullscreen(2, false)); // busy is NOT fullscreen (v0.4.19)
         assert!(!quns_fullscreen(2, true)); // desktop shell focus
         assert!(!quns_fullscreen(5, false)); // accepts notifications
         assert!(!quns_fullscreen(1, false)); // not present / locked
@@ -169,9 +169,9 @@ mod tests{
 }
 
 // ── Fullscreen detection (upstream electron/main/fullscreen.ts) ────
-// SHQueryUserNotificationState: 2 QUNS_BUSY, 3 QUNS_RUNNING_D3D_FULL_
-// SCREEN, 4 QUNS_PRESENTATION_MODE. State 2 also fires for the
-// desktop/shell itself, so those foreground classes are excluded.
+// SHQueryUserNotificationState: 3 QUNS_RUNNING_D3D_FULL_SCREEN,
+// 4 QUNS_PRESENTATION_MODE only. QUNS_BUSY (2) fires for ordinary
+// maximized/busy apps and must never hide the bar or indicator.
 #[link(name="shell32")]
 extern "system"{
     fn SHQueryUserNotificationState(state:*mut i32)->i32;
@@ -181,8 +181,8 @@ extern "system"{
     fn GetClassNameW(h:H,name:*mut u16,n:i32)->i32;
     fn CreateIconIndirect(info:*const IconInfo)->H;
 }
-pub fn quns_fullscreen(state:i32,desktop_shell:bool)->bool{
-    matches!(state,2|3|4) && !(state==2 && desktop_shell)
+pub fn quns_fullscreen(state:i32,_desktop_shell:bool)->bool{
+    matches!(state,3|4)
 }
 unsafe fn desktop_shell_foreground()->bool{
     let fg=GetForegroundWindow();
@@ -323,8 +323,13 @@ pub unsafe fn downloads()->Option<std::path::PathBuf>{
 pub fn xy(l:H)->P{P(l as i16 as i32,(l>>16) as i16 as i32)}
 pub fn contains(r:R,p:P)->bool{p.0>=r.0 && p.0<r.2 && p.1>=r.1 && p.1<r.3}
 pub fn rgb(c:u32)->u32{(c&255)<<16 | c&0xff00 | c>>16}
-pub unsafe fn font(px:i32,weight:i32,name:&str)->H{
-    CreateFontW(-px,0,0,0,weight,0,0,0,0,0,0,6,0,w(name).as_ptr())
+pub unsafe fn font(px:i32,weight:i32,name:&str)->H{font_q(px,weight,name,5)}
+/// Exact-size font, rendered by GDI at that size — text is never a
+/// scaled bitmap. Quality 5 = CLEARTYPE_QUALITY (subpixel, hinted)
+/// for opaque surfaces; 4 = ANTIALIASED_QUALITY (grayscale) for text
+/// over the translucent Glass backdrop, where ClearType fringes.
+pub unsafe fn font_q(px:i32,weight:i32,name:&str,quality:i32)->H{
+    CreateFontW(-px.max(1),0,0,0,weight,0,0,0,0,0,0,quality as u32,0,w(name).as_ptr())
 }
 
 // ── Synthesized UI sounds (upstream soundEffects.ts recipes) ────────

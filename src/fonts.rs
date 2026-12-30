@@ -2,7 +2,6 @@ use crate::{native::*, win::*};
 use std::sync::OnceLock;
 #[link(name = "gdi32")]
 extern "system" {
-    fn AddFontMemResourceEx(data: *const u8, size: u32, reserved: H, count: &mut u32) -> H;
     fn GetTextFaceW(dc: H, n: i32, out: *mut u16) -> i32;
 }
 pub const FACES: [(&str, &str); 12] = [
@@ -34,34 +33,6 @@ pub fn weight(requested: i32) -> i32 {
 pub fn available() -> &'static Vec<usize> {
     static LIST: OnceLock<Vec<usize>> = OnceLock::new();
     LIST.get_or_init(|| unsafe {
-        // Use the user's own official fonts privately. Never redistribute raw font files.
-        if let Some(home) = std::env::var_os("USERPROFILE") {
-            let root = std::path::PathBuf::from(home)
-                .join("Downloads/Compressed/Thmanyah-Font-Family/thmanyah typeface");
-            for family in ["thmanyahsans","thmanyahseriftext","thmanyahserifdisplay"] {
-                for weight in ["Regular","Bold","Medium","Light","Black"] {
-                    let file = root.join(family).join("otf").join(format!("{family}-{weight}.otf"));
-                    if let Ok(data) = std::fs::read(file) {
-                        let mut count = 0;
-                        AddFontMemResourceEx(data.as_ptr(),data.len() as u32,0,&mut count);
-                    }
-                }
-            }
-        }
-        if let Some(base) = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("fonts")))
-        {
-            for family in ["Cairo", "Tajawal", "Almarai", "Alexandria"] {
-                for weight in ["Regular", "Bold"] {
-                    let file = base.join(format!("{family}-{weight}.ttf"));
-                    if let Ok(data) = std::fs::read(file) {
-                        let mut n = 0;
-                        AddFontMemResourceEx(data.as_ptr(), data.len() as u32, 0, &mut n);
-                    }
-                }
-            }
-        }
         let dc = CreateCompatibleDC(0);
         let mut list = vec![];
         for (i, (face, _)) in FACES.iter().enumerate() {
@@ -107,6 +78,8 @@ pub fn name(i: usize, ar: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::weight;
+    #[test]
+    fn system_font_fallback(){assert!(super::available().contains(&9));assert!(super::available().contains(&super::chosen(usize::MAX)));}
     #[test]
     fn weights_land_on_real_thmanyah_faces() {
         assert_eq!(weight(300), 300);
