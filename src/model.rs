@@ -1026,11 +1026,21 @@ pub fn image_source(text: &str, html: &str, screenshot_format: bool, virtual_fil
     2
 }
 
+#[cfg(feature = "portable")]
+pub fn home() -> PathBuf {
+    std::env::current_exe().expect("executable path").with_file_name("Data")
+}
+#[cfg(not(feature = "portable"))]
 pub fn home() -> PathBuf {
     PathBuf::from(
         std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| std::env::temp_dir().into_os_string()),
     )
     .join("RustDrop")
+}
+#[cfg(all(test, feature = "portable"))]
+#[test]
+fn portable_home_is_next_to_executable() {
+    assert_eq!(home(), std::env::current_exe().unwrap().parent().unwrap().join("Data"));
 }
 #[cfg(test)]
 mod tests {

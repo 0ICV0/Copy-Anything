@@ -5,6 +5,7 @@
 *.woff*
 *.bin.tmp
 /dist/
+/Data/
 /RustDropDemo/
 *.exe
 *.log

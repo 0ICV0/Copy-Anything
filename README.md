@@ -10,9 +10,19 @@
 
 ![Top shelf showing Arabic text, image cards and search](screenshots/shelf.png)
 
+## Downloads
+
+| Windows x64 | How it works |
+|:--|:--|
+| [**Portable ZIP**](https://github.com/0ICV0/Copy-Anything/releases/latest/download/CopyEverything-Portable-Windows-x64.zip) | Extract and run `CopyEverything-Portable.exe`. Settings and history stay in `Data` next to the app. Launch at sign-in is off by default. |
+| [**Direct EXE**](https://github.com/0ICV0/Copy-Anything/releases/latest/download/CopyEverything.exe) | Run immediately, without installation. Uses `%LOCALAPPDATA%\RustDrop`. |
+| [**Standard ZIP**](https://github.com/0ICV0/Copy-Anything/releases/latest/download/CopyEverything-Glass-Windows-x64.zip) | Same EXE with licences and notices. Extract before running. |
+
+Exit other copies first. Portable history uses Windows DPAPI and may not open on another PC or account. Never share the `Data` folder.
+
 ## From copy to paste
 
-1. **Extract the ZIP** to a folder you can write to, then run `CopyEverything.exe`. The release is unsigned. Check the SHA-256 on the release page before running it.
+1. **Run the chosen executable** from a writable folder. The release is unsigned. Check the SHA-256 on the release page before running it.
 2. **Copy** a passage, screenshot or file as usual. Press **Alt + C** to open the shelf. You can change the shortcut in Settings.
 3. **Choose a card** to paste it into your previous window. Use the copy icon to leave it on the clipboard instead. Pin frequent items or select several files to drag together.
 
@@ -52,7 +62,7 @@ Demo mode uses synthetic cards and skips clipboard monitoring and publishing. Om
 
 ## Privacy and storage
 
-Normal mode monitors the Windows clipboard. Launch at sign-in is enabled by default and can be turned off in Settings. Pause capture before copying secrets. Exclusion flags are respected, but applications do not always set them. History and image blobs are encrypted with Windows DPAPI in `%LOCALAPPDATA%\RustDrop`. Preferences, diagnostics and files staged for drag and drop are separate. Do not share this folder with bug reports.
+Outside demo mode the app monitors the Windows clipboard. In the standard edition, launch at sign-in is enabled by default and can be turned off in Settings. Pause capture before copying secrets. Exclusion flags are respected, but applications do not always set them. History and image blobs are encrypted with Windows DPAPI in `%LOCALAPPDATA%\RustDrop` (portable: `Data` next to the executable). Preferences, diagnostics and files staged for drag and drop are separate. Do not share this folder with bug reports.
 
 Glass samples a low-resolution image of the area behind the shelf or text reader when it opens. The sample stays in memory. Dark and Light skip sampling. GPU rendering uses [rust-glass](https://github.com/MasterKPG/rust-glass) alongside native Windows controls. Uncached emoji may briefly show loading dots.
 
@@ -65,7 +75,7 @@ cargo test --locked -- --test-threads=1
 cargo build --locked --release -j 1
 ```
 
-The executable is `target\release\CopyEverything.exe`. This public build uses locally installed fonts, with Segoe UI always available. No thmanyah font files are distributed. See [contributing](CONTRIBUTING.md) for verification and translation updates.
+The executable is `target\release\CopyEverything.exe`. For the portable edition, add `--features portable` to the build command and rename the output to `CopyEverything-Portable.exe`. This public build uses locally installed fonts, with Segoe UI always available. No thmanyah font files are distributed. See [contributing](CONTRIBUTING.md) for verification and translation updates.
 
 ## Credits and licensing
 

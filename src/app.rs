@@ -551,6 +551,7 @@ impl App{
         let path=if demo{std::env::current_exe().unwrap_or_default().parent().unwrap_or(Path::new(".")).join("RustDropDemo")}else{home()};
         let dir=path.join("Transfers");
         let mut prefs=Prefs::default();
+        if cfg!(feature="portable"){prefs.launch=false;}
         let mut locked=false;
         let mut recovered=false;
         let mut s=Shelf::default();
@@ -3396,6 +3397,17 @@ unsafe extern "system" fn wndproc(h:H,msg:u32,a:H,b:H)->H{
 }
 pub unsafe fn run(){
     let demo=std::env::args_os().any(|s|s=="--demo");
+    #[cfg(feature="portable")]
+    if !demo {
+        let data=home();
+        let probe=data.join(format!(".write-{}",std::process::id()));
+        if fs::create_dir_all(&data).and_then(|_|fs::OpenOptions::new()
+            .create_new(true).write(true).open(&probe)).is_err(){
+            MessageBoxW(0,w("Extract the portable app to a writable folder.\nفكّ ضغط النسخة المحمولة في مجلد يسمح بالكتابة.").as_ptr(),w("Copy Everything Portable").as_ptr(),0x10);
+            return
+        }
+        let _=fs::remove_file(probe);
+    }
     let mutex=CreateMutexW(0,0,w(if demo{"Local\\RustDrop.Sample"}else{"Local\\RustDrop.Shelf"}).as_ptr());
     if mutex==0{return}
     if GetLastError()==183{
